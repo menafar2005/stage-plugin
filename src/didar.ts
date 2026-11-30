@@ -1,9 +1,29 @@
-// Didar clients for installation and OpenAPI. Requests and responses are logged with secrets redacted.
+// Didar clients for installation and OpenAPI. HTTP bodies are logged as received, with credentials redacted.
 import { decryptSecret } from "./crypto";
 import { collectSecrets, envSecrets, Env, nowIso, redactBody, redactHeaders, redactMessage, redactUrl } from "./util";
 
-export const REDACTION_VERSION = 2;
+const REDACTION_VERSION = 4;
 const MARKETPLACE_TIMEOUT_MS = 10_000;
+const INLINE_BODY_BYTES = 1_500_000;
+// At most 750,000 UTF-8 bytes per part, with room for D1 row overhead.
+const BODY_PART_CHARS = 250_000;
+
+function bodyParts(env: Env, kind: "request" | "response", body: string | null) {
+  const statements: D1PreparedStatement[] = [];
+  if (!body) return statements;
+  for (let start = 0; start < body.length;) {
+    let end = Math.min(start + BODY_PART_CHARS, body.length);
+    const last = body.charCodeAt(end - 1);
+    if (end < body.length && last >= 0xd800 && last <= 0xdbff) end--;
+    // The part table has no rowid, so the parent INSERT stays last_insert_rowid() for every part in the batch.
+    statements.push(env.DB.prepare(
+      `INSERT INTO external_api_call_body_parts (call_id, body_kind, part_index, body)
+       VALUES (last_insert_rowid(), ?, ?, ?)`,
+    ).bind(kind, statements.length, body.slice(start, end)));
+    start = end;
+  }
+  return statements;
+}
 
 export class DidarError extends Error {
   constructor(public status: number, public code: string | null, public traceId: string | null) {
@@ -34,45 +54,52 @@ async function loggedFetch(env: Env, ctx: ExecutionContext, service: string, url
   const started = Date.now();
   const startedIso = nowIso();
   let res: Response | null = null;
-  let raw = "";
+  let raw: string | null = null;
   let error: Error | null = null;
   try {
     res = await fetch(url, { ...init, signal: init.signal ?? (opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined) });
-    raw = await res.text();
+    if (res.body) raw = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(await res.arrayBuffer());
   } catch (e) {
     error = e as Error;
   }
 
   let body: any = null;
   try {
-    body = raw ? JSON.parse(raw) : null;
+    body = raw ? JSON.parse(raw.replace(/^\uFEFF/, "")) : null;
   } catch {
     /* non-JSON */
   }
 
   // Everything secret in this exchange: env secrets, values we sent, and every secret-keyed value in the reply.
-  const known = [...envSecrets(env), ...(opts.secrets ?? []).filter((s): s is string => !!s), ...collectSecrets(body)];
   const reqHeaders = new Headers(init.headers);
+  const known = [
+    ...envSecrets(env), ...(opts.secrets ?? []).filter((s): s is string => !!s), ...collectSecrets(body),
+    ...collectSecrets(Object.fromEntries(reqHeaders)),
+    ...collectSecrets(res && Object.fromEntries(res.headers)),
+  ];
   const redact = (value: string | null | undefined) => value ? redactMessage(value, known) : null;
   const reqBody = redactBody(init.body as string | undefined, { extra: opts.requestSecretKeys, known, contentType: reqHeaders.get("Content-Type") });
-  ctx.waitUntil(
-    env.DB.prepare(
-      `INSERT INTO external_api_calls (biz_domain_id, service, call_source, request_started_at, response_received_at, duration_ms,
-         request_method, request_url, request_headers, request_body, response_status, response_status_text, response_headers,
-         response_body, success, error_name, error_message, error_code, trace_id, redaction_version)
-       VALUES (?, ?, 'backend', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
-        opts.bizDomainId ?? "", service, startedIso, nowIso(), Date.now() - started,
-        init.method ?? "GET", redactUrl(url, known), redactHeaders(reqHeaders, known), reqBody,
-        res?.status ?? null, redact(res?.statusText), res ? redactHeaders(res.headers, known) : null,
-        res ? redactBody(raw, { known, contentType: res.headers.get("Content-Type") }) : null,
-        res?.ok ? 1 : 0, redact(error?.name), redact(error?.message), redact(errorCodeOf(body)), redact(traceIdOf(body)),
-        REDACTION_VERSION,
-      )
-      .run()
-      .catch(() => console.error("external_api_calls insert failed")),
+  const resBody = redactBody(raw, { known, contentType: res?.headers.get("Content-Type") });
+  const encoder = new TextEncoder();
+  const overflow = (reqBody?.length || 0) + (resBody?.length || 0) > INLINE_BODY_BYTES / 3 &&
+    encoder.encode(reqBody ?? "").byteLength + encoder.encode(resBody ?? "").byteLength > INLINE_BODY_BYTES;
+  const log = env.DB.prepare(
+    `INSERT INTO external_api_calls (biz_domain_id, service, call_source, request_started_at, response_received_at, duration_ms,
+       request_method, request_url, request_headers, request_body, response_status, response_status_text, response_headers,
+       response_body, success, error_name, error_message, error_code, trace_id, redaction_version)
+     VALUES (?, ?, 'backend', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    opts.bizDomainId ?? "", service, startedIso, nowIso(), Date.now() - started,
+    init.method ?? "GET", redactUrl(url, known), redactHeaders(reqHeaders, known), overflow && reqBody ? null : reqBody,
+    res?.status ?? null, redact(res?.statusText), res ? redactHeaders(res.headers, known) : null,
+    overflow && resBody ? null : resBody,
+    res?.ok ? 1 : 0, redact(error?.name), redact(error?.message), redact(errorCodeOf(body)), redact(traceIdOf(body)),
+    REDACTION_VERSION,
   );
+  const write = overflow
+    ? env.DB.batch([log, ...bodyParts(env, "request", reqBody), ...bodyParts(env, "response", resBody)])
+    : log.run();
+  ctx.waitUntil(write.catch(() => console.error("external_api_calls insert failed")));
 
   if (error) throw new Error("Didar request failed");
   return { status: res!.status, body };

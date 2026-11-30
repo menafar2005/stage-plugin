@@ -94,15 +94,12 @@ export function isSecretKey(key: string, extra: readonly string[] = []): boolean
   return k.endsWith("token") || k.endsWith("secret") || k.endsWith("apikey") || k.endsWith("password");
 }
 
-/** `extra` adds keys for this call only (e.g. "code" in request bodies; error.code in responses stays visible). */
-export function redactDeep(value: unknown, extra: readonly string[] = [], known: readonly string[] = [], maskOpaque = true): unknown {
-  if (Array.isArray(value)) return value.map((v) => redactDeep(v, extra, known, maskOpaque));
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [
-      scrubText(k, known, false), isSecretKey(k, extra) && v != null && v !== "" ? REDACTED : redactDeep(v, extra, known, maskOpaque),
-    ]));
-  }
-  return typeof value === "string" ? scrubText(scrubPairs(value, extra), known, maskOpaque) : value;
+/** Body field names such as state, nextPageToken or a suffix of "secret" can be ordinary app data. */
+function isBodyCredentialKey(key: string, extra: readonly string[]): boolean {
+  const k = normalizeKey(key);
+  return (SECRET_KEYS.has(k) && !["state", "referer", "referrer"].includes(k)) ||
+    ["jwtsecret", "bearertoken", "privatekey"].includes(k) ||
+    extra.some((name) => normalizeKey(name) === k);
 }
 
 /** Collects the values of every secret key in a parsed body, so they can be scrubbed from any other text too. */
@@ -110,7 +107,7 @@ export function collectSecrets(value: unknown, extra: readonly string[] = [], ou
   if (Array.isArray(value)) value.forEach((v) => collectSecrets(v, extra, out));
   else if (value && typeof value === "object") {
     for (const [k, v] of Object.entries(value)) {
-      if (isSecretKey(k, extra)) collectSecretStrings(v, out);
+      if (isBodyCredentialKey(k, extra)) collectSecretStrings(v, out);
       else collectSecrets(v, extra, out);
     }
   }
@@ -132,13 +129,20 @@ function collectSecretStrings(value: unknown, out: string[]) {
  * opaque token. Known values matter: a refresh token may contain dots or be short enough to escape the regexes.
  */
 export function scrubText(s: string, known: readonly string[] = [], maskOpaque = true): string {
-  let out = s;
-  for (const secret of [...new Set(known)].filter(Boolean).sort((a, b) => b.length - a.length)) {
+  return textScrubber(known, maskOpaque)(s);
+}
+
+function textScrubber(known: readonly string[], maskOpaque: boolean) {
+  const forms = [...new Set(known)].filter(Boolean).sort((a, b) => b.length - a.length).flatMap((secret) => {
     const encoded = encodeURIComponent(new TextDecoder().decode(enc.encode(secret)));
     const formEncoded = new URLSearchParams({ v: secret }).toString().slice(2);
-    for (const form of new Set([secret, encoded, formEncoded, JSON.stringify(secret).slice(1, -1)])) out = out.split(form).join(REDACTED);
-  }
-  return maskTokens(out, maskOpaque);
+    return [...new Set([secret, encoded, formEncoded, JSON.stringify(secret).slice(1, -1)])];
+  });
+  return (value: string) => {
+    let clean = value;
+    for (const form of forms) clean = clean.replaceAll(form, REDACTED);
+    return maskTokens(clean, maskOpaque);
+  };
 }
 
 function maskTokens(s: string, maskOpaque: boolean): string {
@@ -147,32 +151,98 @@ function maskTokens(s: string, maskOpaque: boolean): string {
 }
 
 /** `key=value` / `"key":"value"` pairs for secret keys inside free text (non-JSON bodies, error messages). */
-function scrubPairs(s: string, extra: readonly string[]): string {
+function scrubPairs(s: string, extra: readonly string[], matchKey: (key: string, extra: readonly string[]) => boolean = isSecretKey): string {
   return s
-    .replace(/("([^"\\]{1,64})"\s*:\s*)"(?:[^"\\]|\\.)*"/g, (m, pre: string, key: string) => (isSecretKey(key, extra) ? `${pre}"${REDACTED}"` : m))
-    .replace(/(^|\n)([A-Za-z0-9_.-]{1,64}):[^\r\n]*/g, (m, sep: string, key: string) => (isSecretKey(key, extra) ? `${sep}${key}: ${REDACTED}` : m))
-    .replace(/(^|[?&\s;,])([A-Za-z0-9_.-]{1,64})=([^&\s;,]*)/g, (m, sep: string, key: string) => (isSecretKey(key, extra) ? `${sep}${key}=${REDACTED}` : m));
+    .replace(/("([^"\\]{1,64})"\s*:\s*)"(?:[^"\\]|\\.)*"/g, (m, pre: string, key: string) => (matchKey(key, extra) ? `${pre}"${REDACTED}"` : m))
+    .replace(/(^|\n)([ \t]*([A-Za-z][A-Za-z0-9_.\- \t]{0,63}):[ \t]*)[^\r\n]*/g, (m, sep: string, prefix: string, key: string) => (matchKey(key, extra) ? `${sep}${prefix}${REDACTED}` : m))
+    .replace(/(^|[?&\s;,])([A-Za-z0-9_.-]{1,64})=([^&\s;,]*)/g, (m, sep: string, key: string) => (matchKey(key, extra) ? `${sep}${key}=${REDACTED}` : m));
 }
 
-/** Any request/response body (JSON, form-urlencoded or text) with secrets removed. */
+function redactJsonSource(raw: string, extra: readonly string[], known: readonly string[]): string {
+  // The input has already been checked as JSON. Work on token positions to retain the original
+  // encoding, spacing, duplicate keys and number syntax outside credential values.
+  const scan = () => raw.matchAll(/"[^"\\]*(?:\\.[^"\\]*)*"|[{}\[\]:,]|[^{}\[\]":,\s]+/g);
+  const tokens = scan();
+  const credentials: { start: number; end: number }[] = [];
+  const secrets = [...known];
+  for (const field of tokens) {
+    if (!field[0].startsWith('"') || tokens.next().value?.[0] !== ":" || !isBodyCredentialKey(JSON.parse(field[0]), extra)) continue;
+    let valueToken = tokens.next().value!;
+    const start = valueToken.index!;
+    if (valueToken[0] === "{" || valueToken[0] === "[") {
+      let depth = 1;
+      while (depth > 0) {
+        valueToken = tokens.next().value!;
+        if (valueToken[0] === "{" || valueToken[0] === "[") depth++;
+        if (valueToken[0] === "}" || valueToken[0] === "]") depth--;
+      }
+    }
+    const end = valueToken.index! + valueToken[0].length;
+    const value: unknown = JSON.parse(raw.slice(start, end));
+    if (value !== null && value !== "") {
+      collectSecretStrings(value, secrets);
+      credentials.push({ start, end });
+    }
+  }
+
+  const output: string[] = [];
+  let cursor = 0;
+  let credential = 0;
+  const cleanText = textScrubber(secrets, false);
+  for (const token of scan()) {
+    const start = token.index!;
+    if (start < cursor) continue;
+    const edit = credentials[credential];
+    if (edit?.start === start) {
+      output.push(raw.slice(cursor, start), JSON.stringify(REDACTED));
+      cursor = edit.end;
+      credential++;
+      continue;
+    }
+    if (!token[0].startsWith('"')) continue;
+
+    const value: string = JSON.parse(token[0]);
+    const clean = cleanText(scrubPairs(value, extra, isBodyCredentialKey));
+    if (clean !== value) {
+      output.push(raw.slice(cursor, start), JSON.stringify(clean));
+      cursor = start + token[0].length;
+    }
+  }
+  output.push(raw.slice(cursor));
+  return output.join("");
+}
+
+function redactFormSource(raw: string, extra: readonly string[], known: readonly string[]): string {
+  const fields = raw.split("&").map((source) => {
+    const parsed = new URLSearchParams(`_${source}`);
+    const [key, value] = parsed.entries().next().value!;
+    const field = key.slice(1);
+    return { source, field, value, credential: source.includes("=") && isBodyCredentialKey(field, extra) };
+  });
+  const secrets = [...known, ...fields.filter((f) => f.credential).map((f) => f.value)];
+  const cleanText = textScrubber(secrets, false);
+  return fields.map(({ source, field, value, credential }) => {
+    const equals = source.indexOf("=");
+    const key = cleanText(field);
+    if (equals < 0) return key === field ? source : encodeURIComponent(key);
+    const clean = credential && value ? REDACTED : cleanText(value);
+    return `${key === field ? source.slice(0, equals) : encodeURIComponent(key)}=${clean === value ? source.slice(equals + 1) : encodeURIComponent(clean)}`;
+  }).join("&");
+}
+
+/** Retain the source text outside credential values. Empty bodies and absent bodies are distinct. */
 export function redactBody(
-  raw: string | null | undefined, opts: { extra?: readonly string[]; known?: readonly string[]; contentType?: string | null; max?: number } = {},
+  raw: string | null | undefined, opts: { extra?: readonly string[]; known?: readonly string[]; contentType?: string | null } = {},
 ): string | null {
-  if (raw == null || raw === "") return null;
-  const { extra = [], known = [], contentType, max = 500_000 } = opts;
-  const clip = (s: string) => (s.length > max ? `${s.slice(0, max)}…[truncated ${s.length - max} chars]` : s);
+  if (raw == null || raw === "") return raw ?? null;
+  const { extra = [], known = [], contentType } = opts;
+  if (contentType?.toLowerCase().includes("application/x-www-form-urlencoded")) return redactFormSource(raw, extra, known);
   try {
-    return clip(JSON.stringify(redactDeep(JSON.parse(raw), extra, known)));
+    JSON.parse(raw.replace(/^\uFEFF/, ""));
   } catch {
-    /* not JSON */
+    return scrubText(scrubPairs(raw, extra, isBodyCredentialKey), known, false);
   }
-  if ((contentType ?? "").includes("application/x-www-form-urlencoded")) {
-    const p = new URLSearchParams(raw);
-    for (const k of [...new Set(p.keys())]) if (isSecretKey(k, extra)) p.set(k, REDACTED);
-    return clip(scrubText(p.toString().replace(/%5BREDACTED%5D/g, REDACTED), known));
-  }
-  // e.g. a Cloudflare "error code: 502" page: keep it so the real error is visible.
-  return clip("[text] " + scrubText(scrubPairs(raw, extra), known));
+  return redactJsonSource(raw, extra, known);
 }
 
 /** Error messages / anything printed with console.*: secret pairs, known values and token-looking strings removed. */

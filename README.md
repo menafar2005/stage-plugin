@@ -35,7 +35,9 @@ is `stage-plugin-db`. Register these paths on the Worker's HTTPS origin in Devel
   verifies `body_sha256` against the SHA-256 of the exact UTF-8 body before parsing and validating
   it. A change to whitespace or key order invalidates the hash. Use a JSON body for the panel as
   well, for example `{}`, signed over those exact bytes. CORS allows `POST` and `Content-Type`
-  from the configured Didar origin.
+  from the configured Didar origin. Accepted modal and panel events retain the original request body
+  and the exact JSON response text, with credential values masked, in `extension_events.payload`
+  and `extension_events.response_body`.
 - Page session creation and accepted JSON operations atomically claim the hash of `jti` and write
   their event in D1. Subsequent use returns 409. An invalid JWT, context, body or form never consumes
   the launch ID. A failed D1 batch rolls back the claim and the event. The Worker performs no
@@ -88,9 +90,9 @@ following with a protected JSON file. The command uploads a version for later de
 npx wrangler versions upload --secrets-file <protected-json-file>
 ```
 
-Apply migration 0006 to the target D1 before activating the new version. It creates the replay and
-session tables and retires legacy launch sessions. Users start a fresh Marketplace launch after
-the change.
+Apply pending migrations to the target D1 before activating the new version. Migration 0006 sets up the
+JWT-only sessions and replay protection. Migration 0007 adds JSON response storage and the table for
+large API log bodies.
 
 ```bash
 npm run db:migrate:remote
@@ -116,8 +118,16 @@ launch contract provides no ongoing Marketplace permission check during that ses
 
 ## Logs and migration
 
-The Worker records redacted outbound request/response data and minimal inbound rate-limit metadata.
-Wrangler disables invocation logs and traces and enables query-string redaction. Migration 0006 removes old stored runtime
+The Worker records API request and response text as sent and received, including spacing, key order,
+JSON number spelling and form encoding. It masks credential values. New rows use `redaction_version = 4`.
+Regular bodies are stored in `external_api_calls.request_body` and `external_api_calls.response_body`.
+If the combined body size approaches D1's row limit, read the full text from
+`external_api_call_body_parts` using the call ID and body kind, ordered by `part_index`, and join the
+parts with no separator. The parts expire with their API call row. Historic rows retain their existing content.
+[D1 size limits](https://developers.cloudflare.com/d1/platform/limits/)
+
+The Worker keeps minimal inbound rate-limit metadata. Wrangler disables invocation logs and traces
+and enables query-string redaction. Migration 0006 removes old stored runtime
 credentials and scrubs the version 3 log rows that used to capture raw requests. After the authorized
 rollout, use the rerunnable scrub and counts-only check to cover rows the previous Worker may have
 added during the rollout.

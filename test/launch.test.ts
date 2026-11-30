@@ -136,12 +136,14 @@ describe("signed JSON", () => {
     const env = makeEnv(db, { APP_ENV: "development", LAUNCH_DIAGNOSTICS: "true" });
     const response = await worker.fetch(launch.request(), env, makeCtx().ctx);
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ ok: true, close: true, diagnostics: { jwt: "verified", body_sha256: "matched" } });
+    const rawReply = await response.text();
+    expect(JSON.parse(rawReply)).toMatchObject({ ok: true, close: true, diagnostics: { jwt: "verified", body_sha256: "matched" } });
     expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     const row = db.rows("SELECT * FROM extension_events")[0];
     expect(row.biz_domain_id).toBe(BIZ);
-    expect(JSON.parse(row.payload)).toEqual(payload);
+    expect(row.payload).toBe(launch.body);
+    expect(row.response_body).toBe(rawReply);
   });
 
   it("rejects GET, missing or invalid signed hashes, absent body, changed whitespace, invalid UTF-8 and wrong media type", async () => {
@@ -225,9 +227,11 @@ describe("signed JSON", () => {
       .run(BIZ, USER_B);
     const env = makeEnv(db);
     const { ctx } = makeCtx();
-    const launch = await launchRequest("json_panel", { body: JSON.stringify({ companyId: USER_B }) });
+    const launch = await launchRequest("json_panel", { body: JSON.stringify({ companyId: USER_B }, null, 2) });
     const response = await worker.fetch(launch.request(), env, ctx);
-    expect(await response.json()).toMatchObject({ ok: true, data: { values: { totalAssignments: "1", lastAssignment: expect.stringContaining("rep-a") } } });
+    const rawReply = await response.text();
+    expect(JSON.parse(rawReply)).toMatchObject({ ok: true, data: { values: { totalAssignments: "1", lastAssignment: expect.stringContaining("rep-a") } } });
+    expect(db.rows("SELECT payload, response_body FROM extension_events")).toEqual([{ payload: launch.body, response_body: rawReply }]);
   });
 
   it("redacts credentials from inbound headers, query, payload, session data and diagnostics", async () => {
@@ -235,7 +239,7 @@ describe("signed JSON", () => {
     const terms = ["old-launch-code", "short-api-key", "short-auth", "header-only-secret"];
     const otherToken = (await launchRequest("link")).token;
     const body = JSON.stringify({
-      assignedUserId: "rep", note: `${terms[1]} ${terms[2]} ${otherToken} ${SECRET}`,
+      assignedUserId: "rep", note: `${terms[1]} ${terms[2]} ${terms[3]} ${otherToken} ${SECRET}`,
       values: { LaunchCode: terms[0], API_Key: terms[1], Authorization: terms[2] },
     });
     const launch = await launchRequest("json_modal", { body, key: SECRET });

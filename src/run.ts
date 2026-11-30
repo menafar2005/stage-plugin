@@ -1,6 +1,6 @@
 import { jwtVerify, type JWTPayload } from "jose";
 import type { Secrets } from "./config";
-import { collectSecrets, Env, envSecrets, isGuid, nowSec, redactDeep, sha256Hex } from "./util";
+import { Env, isGuid, nowSec, sha256Hex } from "./util";
 
 const ROUTE_SETTINGS = {
   link: { secret: "JWT_SECRET_LINK", runtime: "DIDAR_RUNTIME_ID_LINK" },
@@ -164,14 +164,13 @@ export function consumeLaunch(env: Env, launch: VerifiedLaunch) {
 }
 
 export function launchEvent(
-  env: Env, context: LaunchContext, kind: ExtensionKind, payload: Record<string, unknown> | null,
+  env: Env, context: LaunchContext, kind: ExtensionKind, payload: string | null, responseBody: string | null = null,
 ) {
   const { bizDomainId, runtimeId, location, entityType, entityIds } = context;
-  const data = payload && JSON.stringify(redactDeep(payload, [], [...envSecrets(env), ...collectSecrets(payload)], false));
   return env.DB.prepare(
-    `INSERT INTO extension_events (biz_domain_id, runtime_id, event_action, event_object, location, entity_ids, payload)
-     SELECT ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
-  ).bind(bizDomainId, runtimeId, kind, entityType, location, JSON.stringify(entityIds), data);
+    `INSERT INTO extension_events (biz_domain_id, runtime_id, event_action, event_object, location, entity_ids, payload, response_body)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
+  ).bind(bizDomainId, runtimeId, kind, entityType, location, JSON.stringify(entityIds), payload, responseBody);
 }
 
 export type BodyHashStatus = "matched" | "mismatch" | "missing" | "not_checked";

@@ -1,6 +1,6 @@
 import modalSchema from "../didar/json-modal.schema.json";
 import { consumeLaunch, launchDiagnostics, launchEvent, REPLAYED_LAUNCH, verifyLaunch, type BodyHashStatus } from "./run";
-import { Env, json, LAUNCH_HEADERS, sha256Hex } from "./util";
+import { collectSecrets, Env, envSecrets, json, LAUNCH_HEADERS, redactBody, sha256Hex } from "./util";
 
 export function corsHeaders(env: Env): Record<string, string> {
   return {
@@ -28,7 +28,7 @@ const BODY_MAX_CHARS = 64 * 1024;
 const BODY_MAX_BYTES = 3 * BODY_MAX_CHARS;
 const INVALID_BODY = "بدنه‌ی درخواست JSON معتبر نیست.";
 type BodyResult =
-  | { ok: true; payload: Record<string, unknown>; hash: "matched" }
+  | { ok: true; payload: Record<string, unknown>; raw: string; hash: "matched" }
   | { ok: false; status: number; message: string; hash: BodyHashStatus };
 
 // Request.text() strips a UTF-8 BOM and replaces malformed sequences. Reject both before decoding so
@@ -79,7 +79,7 @@ async function readSignedPayload(req: Request, signedHash: unknown): Promise<Bod
   try {
     const payload: unknown = JSON.parse(raw);
     if (payload && typeof payload === "object" && !Array.isArray(payload)) {
-      return { ok: true, payload: payload as Record<string, unknown>, hash: "matched" };
+      return { ok: true, payload: payload as Record<string, unknown>, raw, hash: "matched" };
     }
   } catch {
     // The signature and hash may be valid even when the bytes are invalid JSON.
@@ -172,38 +172,36 @@ export async function jsonExtension(req: Request, env: Env, kind: "json_modal" |
     }
   }
 
-  const statements = [
+  const reply = modal
+    ? jsonReply(env, { ok: true, message: "اطلاعات ثبت شد.", close: true, diagnostics })
+    : jsonReply(env, { ok: true, diagnostics, data: { values: await panelValues(env, launch.context.bizDomainId) } });
+  const known = [...envSecrets(env), ...collectSecrets(Object.fromEntries(req.headers))];
+  const requestBody = redactBody(body.raw, { known });
+  const responseBody = redactBody(await reply.clone().text(), { known });
+  const [consumed] = await env.DB.batch([
     consumeLaunch(env, launch),
-    launchEvent(env, launch.context, kind, modal ? body.payload : null),
-  ];
-  if (!modal) {
-    const biz = launch.context.bizDomainId;
-    statements.push(
-      env.DB.prepare(`SELECT COUNT(*) AS n FROM assignment_logs WHERE biz_domain_id = ?`).bind(biz),
-      env.DB.prepare(`SELECT COUNT(*) AS n FROM assignment_logs WHERE biz_domain_id = ? AND created_at >= date('now')`).bind(biz),
-      env.DB.prepare(
-        `SELECT assigned_user_id, deal_id, created_at FROM assignment_logs WHERE biz_domain_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`,
-      ).bind(biz),
-    );
-  }
-  const [consumed, , totals, today, last] = await env.DB.batch<{
-    n?: number; assigned_user_id?: string; deal_id?: string; created_at?: string;
-  }>(statements);
+    launchEvent(env, launch.context, kind, requestBody, responseBody),
+  ]);
   if (consumed.meta.changes !== 1) {
     return jsonReply(env, { ok: false, message: REPLAYED_LAUNCH, diagnostics }, 409);
   }
-  if (modal) return jsonReply(env, { ok: true, message: "اطلاعات ثبت شد.", close: true, diagnostics });
+  return reply;
+}
 
+async function panelValues(env: Env, biz: string) {
+  const [totals, today, last] = await env.DB.batch<{
+    n?: number; assigned_user_id?: string; deal_id?: string; created_at?: string;
+  }>([
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM assignment_logs WHERE biz_domain_id = ?`).bind(biz),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM assignment_logs WHERE biz_domain_id = ? AND created_at >= date('now')`).bind(biz),
+    env.DB.prepare(
+      `SELECT assigned_user_id, deal_id, created_at FROM assignment_logs WHERE biz_domain_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`,
+    ).bind(biz),
+  ]);
   const latest = last.results[0];
-  return jsonReply(env, {
-    ok: true,
-    diagnostics,
-    data: {
-      values: {
-        totalAssignments: String(totals.results[0]?.n ?? 0),
-        todayAssignments: String(today.results[0]?.n ?? 0),
-        lastAssignment: latest?.deal_id ? `${latest.assigned_user_id} — ${latest.created_at}` : "—",
-      },
-    },
-  });
+  return {
+    totalAssignments: String(totals.results[0]?.n ?? 0),
+    todayAssignments: String(today.results[0]?.n ?? 0),
+    lastAssignment: latest?.deal_id ? `${latest.assigned_user_id} — ${latest.created_at}` : "—",
+  };
 }

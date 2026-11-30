@@ -37,7 +37,35 @@ describe("Didar OpenAPI with the installation's api_key (no DIDAR_API_KEY)", () 
     await didarOpenApi(makeEnv(db), ctx, "/api/Tag/GetTagList", undefined, BIZ);
     await flush();
     expect(db.dump(["external_api_calls"])).not.toContain(KEY_A);
-    expect(db.rows("SELECT redaction_version v FROM external_api_calls")).toEqual([{ v: 2 }]);
+    expect(db.rows("SELECT redaction_version v FROM external_api_calls")).toEqual([{ v: 4 }]);
+  });
+
+  it("stores verbatim request and response text including the BOM, duplicate keys and long business values", async () => {
+    const raw = '\uFEFF{\r\n  "Response" : { "amount":1.2300e+4, "amount":-0, "State":"New", "Note":"'.concat("x".repeat(80), '" }\r\n}\n');
+    const calls = fakeFetch(() => new Response(raw, { headers: { "Content-Type": "application/json" } }));
+    const { ctx, flush } = makeCtx();
+    await didarOpenApi(makeEnv(db), ctx, "/api/Deal/GetDeal", { BusinessToken: "a".repeat(80), filter: { ALL: true } }, BIZ);
+    await flush();
+    expect(db.rows("SELECT request_body, response_body FROM external_api_calls")).toEqual([
+      { request_body: calls[0].init.body, response_body: raw },
+    ]);
+  });
+
+  it("stores oversized request and response bodies in ordered parts without splitting a Unicode character", async () => {
+    const raw = " ".repeat(249_999) + "🔑" + "الف".repeat(350_000);
+    const calls = fakeFetch(() => new Response(raw, { status: 502 }));
+    const { ctx, flush } = makeCtx();
+    await expect(didarOpenApi(makeEnv(db), ctx, "/api/Deal/GetDeal", { note: "x".repeat(90) }, BIZ)).rejects.toMatchObject({ status: 502 });
+    await flush();
+    const [parent] = db.rows("SELECT id, request_body, response_body FROM external_api_calls");
+    expect(parent).toMatchObject({ request_body: null, response_body: null });
+    const parts = db.rows("SELECT body_kind, body FROM external_api_call_body_parts WHERE call_id = ? ORDER BY part_index", parent.id);
+    expect(parts.filter((p) => p.body_kind === "request").map((p) => p.body).join("")).toBe(calls[0].init.body);
+    const responseParts = parts.filter((p) => p.body_kind === "response").map((p) => p.body);
+    expect(responseParts[0]).toBe(" ".repeat(249_999));
+    expect(responseParts.join("")).toBe(raw);
+    db.sqlite.prepare("DELETE FROM external_api_calls WHERE id = ?").run(parent.id);
+    expect(db.rows("SELECT * FROM external_api_call_body_parts")).toHaveLength(0);
   });
 
   it("uses exactly the api_key of the given BizDomain and redacts it in the request log", async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isSecretKey, redactBody, redactDeep, redactedQuery, redactHeaders, redactMessage, redactUrl, REDACTED } from "../src/util";
+import { isSecretKey, redactBody, redactedQuery, redactHeaders, redactMessage, redactUrl, REDACTED } from "../src/util";
 
 const RT = "rt.with.dots.short"; // dotted + short: no regex would catch it
 const AT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig";
@@ -20,7 +20,7 @@ describe("redaction", () => {
       error: { code: "REFRESH_TOKEN_INVALID", message: "bad" },
       meta: { traceId: "trace-123" },
     };
-    const out = redactDeep(body) as any;
+    const out = JSON.parse(redactBody(JSON.stringify(body))!);
     expect(out.data.accessToken).toBe(REDACTED);
     expect(out.data.REFRESH_TOKEN).toBe(REDACTED);
     expect(out.data.list[0].refresh_token).toBe(REDACTED);
@@ -45,6 +45,30 @@ describe("redaction", () => {
     expect(out).not.toContain("csecret");
     expect(out).toContain("grant_type=authorization_code");
     expect(out).toContain("client_id=cid");
+  });
+
+  it("preserves JSON source and redacts only credential spans, including escaped and repeated keys", () => {
+    const raw = ' {\r\n  "State":"New", "metric":1.2300e+4, "metric":-0, "dataToken":"A'.concat(
+      'b'.repeat(60), '",\r\n  "API_\\u004Bey" : {"inner":[{"v":"private-key-123"}]}, ',
+      '"echo" : "private-key-123", "unicode" : "\\u0633", ',
+      '"access_token":"first-value", "access_token":"second-value", "first":"first-value"\r\n } ',
+    );
+    const clean = redactBody(raw);
+    expect(clean).toBe(raw
+      .replace('{"inner":[{"v":"private-key-123"}]}', '"[REDACTED]"')
+      .replaceAll('"private-key-123"', '"[REDACTED]"')
+      .replaceAll('"first-value"', '"[REDACTED]"')
+      .replaceAll('"second-value"', '"[REDACTED]"'));
+  });
+
+  it("preserves form encoding, plain text, empty bodies and the absence of a body", () => {
+    const form = "file=a%2fb+z&state=waiting&code=private-1&file=%2F&bare&";
+    expect(redactBody(form, { extra: ["code"], contentType: "application/x-www-form-urlencoded" }))
+      .toBe(form.replace("private-1", "%5BREDACTED%5D"));
+    const plain = "HTTP 502\r\n" + "A".repeat(90) + "\r\n";
+    expect(redactBody(plain)).toBe(plain);
+    expect(redactBody("")).toBe("");
+    expect(redactBody(undefined)).toBeNull();
   });
 
   it("redacts secrets in URL query strings and text pairs", () => {
