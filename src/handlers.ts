@@ -1,11 +1,9 @@
 import { completeInstallation, InstallErrorKind } from "./didar";
 import { encryptSecret } from "./crypto";
-import { framePage, linkPage } from "./pages";
-import { isGuid, startRun } from "./run";
-import { getValidRuntimeSession, SESSION_COOKIE } from "./session";
-import { Env, getCookie, iframeCookie, json, nowSec, randomToken, text } from "./util";
-
-// Every extension accepts any valid Didar Location (1-9); the check lives in startRun (see LOCATION in run.ts).
+import { launchPage } from "./pages";
+import { INVALID_LAUNCH, launchDiagnostics, type PageKind, REPLAYED_LAUNCH, verifyLaunch } from "./run";
+import { cookieName, createLaunchSession, getValidRuntimeSession, SESSION_TTL_SECONDS } from "./session";
+import { Env, getCookie, iframeCookie, isGuid, json, LAUNCH_HEADERS, randomToken, text } from "./util";
 
 // ---------- Install ----------
 export async function installStart(env: Env): Promise<Response> {
@@ -81,53 +79,60 @@ export async function installCallback(req: Request, env: Env, ctx: ExecutionCont
     )
       .bind(parsed.bizDomainId, r.scope, await encryptSecret(env.ENCRYPTION_KEY, r.apiKey), parsed.userId)
       .run();
-  } catch (e) {
-    console.error("installation save failed", (e as Error).name);
+  } catch {
+    console.error("installation save failed");
     return text(500, "نصب در مارکت‌پلیس تأیید شد اما ذخیره‌ی آن ناموفق بود؛ نصب را دوباره از دیدار شروع کن.", clear);
   }
 
   return text(200, "نصب کامل شد. می‌توانی به دیدار برگردی.", clear);
 }
 
-// ---------- Links (Deals list + Deal details) ----------
-export async function linkExtension(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  const r = await startRun(req, env, ctx, "link", { target: "extension" });
-  return r.ok ? linkPage("Hello DIDAR!") : linkPage(r.message, r.status);
-}
-
-// ---------- Custom modal / Custom panel / Settings (any valid location; settings has none) ----------
-async function iframeExtension(
-  req: Request, env: Env, ctx: ExecutionContext,
-  kind: "custom_modal" | "custom_panel" | "settings", target: "extension" | "settings_page", message = "Hello DIDAR!",
+export async function pageExtension(
+  req: Request, env: Env, kind: PageKind, message = "Hello DIDAR!",
 ): Promise<Response> {
-  // resume: an iframe reload (same, already spent launchCode) or a request without launchCode uses the stored session.
-  const r = await startRun(req, env, ctx, kind, { target }, undefined, { resume: true });
-  if (!r.ok) return framePage(env.DIDAR_ORIGIN, r.message, r.status);
-  // The cookie carries only the random session id; it lives as long as the session can be refreshed.
-  return framePage(env.DIDAR_ORIGIN, message, 200, {
-    "Set-Cookie": iframeCookie(SESSION_COOKIE, r.run.sessionId, r.run.sessionExpiresInSeconds),
+  const url = new URL(req.url);
+  const frameAncestor = kind === "link" ? "'none'" : env.DIDAR_ORIGIN;
+  if (url.search === "?session=1") {
+    const s = await getValidRuntimeSession(req, env, kind);
+    return s.ok
+      ? launchPage(frameAncestor, message, 200, launchDiagnostics(env, "verified", s.context))
+      : launchPage(frameAncestor, s.message, s.status, launchDiagnostics(env, "not_checked"));
+  }
+
+  const verified = await verifyLaunch(req, env, kind);
+  if (!verified.ok) {
+    const diagnostics = launchDiagnostics(env, verified.verified ? "verified" : "invalid", verified.verified);
+    return launchPage(frameAncestor, verified.message, verified.status, diagnostics);
+  }
+  const { launch } = verified;
+  const sid = await createLaunchSession(env, kind, launch);
+  if (!sid) {
+    return launchPage(frameAncestor, REPLAYED_LAUNCH, 409, launchDiagnostics(env, "verified", launch.context));
+  }
+  return new Response(null, {
+    status: 303,
+    headers: {
+      ...LAUNCH_HEADERS,
+      Location: `${url.pathname}?session=1`,
+      "Set-Cookie": iframeCookie(cookieName(kind), sid, SESSION_TTL_SECONDS),
+    },
   });
 }
-export const customModal = (req: Request, env: Env, ctx: ExecutionContext) =>
-  iframeExtension(req, env, ctx, "custom_modal", "extension");
-export const customPanel = (req: Request, env: Env, ctx: ExecutionContext) =>
-  iframeExtension(req, env, ctx, "custom_panel", "extension", "hello custom Panel!");
-export const settingsPage = (req: Request, env: Env, ctx: ExecutionContext) =>
-  iframeExtension(req, env, ctx, "settings", "settings_page");
 
-// ---------- Session status for follow-up requests from the iframe (same origin, cookie only) ----------
-// Returns the trusted context and expiries, never a token. Refreshes the JWT when close to expiry.
-export async function sessionInfo(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  const s = await getValidRuntimeSession(req, env, ctx);
-  const headers = { "Cache-Control": "no-store" };
-  if (!s.ok) return json({ ok: false, code: s.reason, message: s.message, relaunch: s.relaunch }, { status: s.status, headers });
-  const { context: c, accessTokenExpiresAt, sessionExpiresAt } = s.session;
+// Follow-up requests from the iframe use the local session cookie.
+export async function sessionInfo(req: Request, env: Env): Promise<Response> {
+  if (new URL(req.url).search) return json({ ok: false, message: INVALID_LAUNCH }, { status: 400, headers: LAUNCH_HEADERS });
+  const s = await getValidRuntimeSession(req, env);
+  if (!s.ok) {
+    return json({ ok: false, code: s.reason, message: s.message, relaunch: s.relaunch }, { status: s.status, headers: LAUNCH_HEADERS });
+  }
+  const c = s.context;
   return json({
     ok: true,
     session: {
       target: c.target, runtimeId: c.runtimeId, location: c.location, entityType: c.entityType, entityIds: c.entityIds,
-      accessTokenExpiresInSeconds: Math.max(0, accessTokenExpiresAt - nowSec()),
-      sessionExpiresAt: new Date(sessionExpiresAt * 1000).toISOString(),
+      sessionExpiresAt: new Date(s.sessionExpiresAt * 1000).toISOString(),
     },
-  }, { headers });
+    diagnostics: launchDiagnostics(env, "verified", c),
+  }, { headers: LAUNCH_HEADERS });
 }

@@ -2,7 +2,9 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { type Env, withConfig } from "../src/util";
+import { SignJWT, type JWTHeaderParameters } from "jose";
+import { vi } from "vitest";
+import { type Env, sha256Hex, withConfig } from "../src/util";
 
 const MIGRATIONS_DIR = join(__dirname, "..", "migrations");
 export const migrationFiles = () => readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql")).sort();
@@ -63,7 +65,6 @@ export class FakeD1 {
   rows(sql: string, ...p: unknown[]): any[] {
     return this.sqlite.prepare(sql).all(...(p as never[])) as any[];
   }
-  /** external_api_calls request columns (logged raw when CONFIG.LOG_RAW_REQUESTS is "true"). */
   requestLog(): string {
     return JSON.stringify(this.rows(`SELECT request_url, request_headers, request_body FROM external_api_calls`));
   }
@@ -90,14 +91,35 @@ export function migratedDb(upTo?: string): FakeD1 {
 }
 
 export const ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64"); // test-only key
-export const CLIENT_SECRET = "test-client-secret-value-123";
+export const CLIENT_SECRET = "test-client-secret-value-1234567890";
+export const CLIENT_ID = "test-client-id";
+export const APP_ID = "55555555-5555-4555-8555-555555555555";
+export const DESTINATIONS = {
+  link: { path: "/didar/link", id: "link-id", secret: "JWT_SECRET_LINK" },
+  custom_modal: { path: "/didar/custom-modal", id: "custom-modal-id", secret: "JWT_SECRET_CUSTOM_MODAL" },
+  custom_panel: { path: "/didar/custom-panel", id: "custom-panel-id", secret: "JWT_SECRET_CUSTOM_PANEL" },
+  json_modal: { path: "/didar/json-modal", id: "json-modal-id", secret: "JWT_SECRET_JSON_MODAL" },
+  json_panel: { path: "/didar/json-panel", id: "json-panel-id", secret: "JWT_SECRET_JSON_PANEL" },
+  settings: { path: "/didar/settings", id: APP_ID, secret: "JWT_SECRET_SETTINGS" },
+} as const;
 
 /**
- * The env the Worker builds: D1 + src/config.ts + secrets (mocked in test/setup.ts). `over` only reaches code that
- * receives this env directly; worker.fetch re-applies the project files, as in production.
+ * Test-only values emulate the bindings passed by Wrangler. The Worker reapplies its committed config.
  */
 export function makeEnv(db: FakeD1, over: Partial<Record<keyof Env, unknown>> = {}): Env {
-  return { ...withConfig({ DB: db as unknown as D1Database }), ...over } as Env;
+  return { ...withConfig({
+    DB: db as unknown as D1Database,
+    DIDAR_CLIENT_ID: CLIENT_ID,
+    DIDAR_CLIENT_SECRET: CLIENT_SECRET,
+    ENCRYPTION_KEY,
+    DIDAR_INSTALLATION_URL: "https://marketplace.didar.test/install?app=test",
+    DIDAR_APP_ID: APP_ID,
+    DIDAR_RUNTIME_ID_LINK: DESTINATIONS.link.id,
+    DIDAR_RUNTIME_ID_CUSTOM_MODAL: DESTINATIONS.custom_modal.id,
+    DIDAR_RUNTIME_ID_CUSTOM_PANEL: DESTINATIONS.custom_panel.id,
+    DIDAR_RUNTIME_ID_JSON_MODAL: DESTINATIONS.json_modal.id,
+    DIDAR_RUNTIME_ID_JSON_PANEL: DESTINATIONS.json_panel.id,
+  }), ...over } as Env;
 }
 
 export function makeCtx() {
@@ -108,16 +130,9 @@ export function makeCtx() {
   };
 }
 
-/** Unsigned JWT-shaped token (the plugin does not verify signatures). */
-export function jwt(claims: Record<string, unknown>): string {
-  const b = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
-  return `${b({ alg: "HS256", typ: "JWT" })}.${b(claims)}.c2lnbmF0dXJl`;
-}
-
 export const USER_A = "11111111-1111-4111-8111-111111111111";
 export const USER_B = "22222222-2222-4222-8222-222222222222";
 export const BIZ = "33333333-3333-4333-8333-333333333333";
-export const RUNTIME = "44444444-4444-4444-8444-444444444444";
 
 export interface Call { url: string; init: RequestInit; body: any }
 type Responder = (call: Call) => Response | Promise<Response>;
@@ -138,29 +153,12 @@ export function fakeFetch(responder: Responder) {
     calls.push(call);
     return responder(call);
   };
-  globalThis.fetch = fn as typeof fetch;
+  vi.stubGlobal("fetch", fn);
   return calls;
 }
 
 export const jsonRes = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", "Set-Cookie": "mk=server-cookie-secret" } });
-
-let seq = 0;
-/** A fresh token set like the new marketplace returns. Refresh tokens contain dots on purpose. */
-export function tokenSet(userId = USER_A, over: Record<string, unknown> = {}) {
-  seq++;
-  return {
-    accessToken: jwt({ sub: userId, bizDomainId: BIZ, jti: `jti-${seq}`, n: seq }),
-    tokenType: "Bearer",
-    expiresInSeconds: 300,
-    context: { target: "extension", runtimeId: RUNTIME, location: 2, entityType: "deal", entityIds: ["d1"], payload: {}, extraField: "kept" },
-    refreshToken: `rt.${seq}.part.${Math.random().toString(36).slice(2)}`,
-    refreshTokenExpiresAt: new Date(Date.now() + 7 * 86400 * 1000).toISOString(),
-    ...over,
-  };
-}
-export const envelope = (data: unknown) => ({ succeeded: true, data, error: null, meta: { traceId: "trace-ok" } });
-export const errorEnvelope = (code: string, traceId = "trace-err") => ({ succeeded: false, data: null, error: { code, message: "x" }, meta: { traceId } });
 
 export const req = (path: string, init: RequestInit & { cookie?: string } = {}) => {
   const headers = new Headers(init.headers);
@@ -169,9 +167,46 @@ export const req = (path: string, init: RequestInit & { cookie?: string } = {}) 
   return new Request(`https://plugin.test${path}`, { ...init, headers });
 };
 
-/** "didar_run=<id>" from a Set-Cookie header. */
 export function runCookie(res: Response): string | null {
-  const sc = res.headers.get("Set-Cookie") ?? "";
-  const m = /didar_run=([^;]+)/.exec(sc);
-  return m ? `didar_run=${m[1]}` : null;
+  return res.headers.get("Set-Cookie")?.split(";")[0] ?? null;
+}
+
+export async function launchRequest(kind: keyof typeof DESTINATIONS, options: {
+  claims?: Record<string, unknown>;
+  header?: JWTHeaderParameters;
+  key?: string;
+  body?: string;
+  query?: (params: URLSearchParams) => void;
+} = {}) {
+  const destination = DESTINATIONS[kind];
+  const settings = kind === "settings";
+  const isJson = kind.startsWith("json_");
+  const body = options.body ?? (kind === "json_modal" ? '{"assignedUserId":"rep"}' : "{}");
+  const now = Math.floor(Date.now() / 1000);
+  const claims = {
+    iss: "Didar.Marketplace.AppLaunch", aud: CLIENT_ID, token_use: "app_launch",
+    sub: USER_A, user_id: USER_A, biz_domain_id: BIZ, app_id: APP_ID, installation_id: "install-01",
+    runtime_id: destination.id, runtime_target: settings ? "settings_page" : "extension",
+    iat: now, nbf: now, exp: now + 300, jti: crypto.randomUUID(),
+    ...(settings ? {} : { location: "2", entity_type: "deal", entity_id: "deal-1" }),
+    ...(isJson ? { body_sha256: await sha256Hex(body) } : {}),
+    ...options.claims,
+  };
+  const token = await new SignJWT(claims).setProtectedHeader(options.header ?? { typ: "app-launch+jwt", alg: "HS256" })
+    .sign(new TextEncoder().encode(options.key ?? CLIENT_SECRET));
+  const params = new URLSearchParams({
+    token, userId: String(claims.user_id), companyId: String(claims.biz_domain_id),
+    id: String(claims.runtime_id), target: String(claims.runtime_target),
+  });
+  if (!settings) {
+    params.set("location", String(claims.location));
+    params.set("resource", String(claims.entity_type));
+    params.set("view", Number(claims.location) % 2 === 0 ? "details" : "list");
+    params.set("selectedIds", JSON.stringify(Array.isArray(claims.entity_id) ? claims.entity_id : [claims.entity_id]));
+  }
+  options.query?.(params);
+  const path = `${destination.path}?${params}`;
+  const request = (over: RequestInit & { cookie?: string } = {}) =>
+    req(path, { ...(isJson ? { method: "POST", body, headers: { "Content-Type": "application/json" } } : {}), ...over });
+  return { request, path, body, token, claims };
 }

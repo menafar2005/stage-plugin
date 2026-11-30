@@ -1,9 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import worker from "../src/index";
-import { exchangeLaunchCode } from "../src/didar";
-import { envelope, errorEnvelope, fakeFetch, jsonRes, makeCtx, makeEnv, migratedDb, readSql, tokenSet } from "./helpers";
-
-afterEach(() => vi.useRealTimers());
+import { makeEnv, migratedDb, readSql } from "./helpers";
 
 const LEGACY_TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsZWdhY3kifQ.legacysig";
 const LEGACY_SECRET = "legacy-client-secret-xyz";
@@ -41,6 +38,7 @@ describe("migrations on an existing (0001) database", () => {
     db.exec(`INSERT INTO external_api_calls (service, request_started_at, request_method, request_url, response_body, redaction_version)
       VALUES ('new', '2026-11-16', 'POST', 'https://m/x?page=1', '{"data":{"accessToken":"[REDACTED]"}}', 2)`);
     const before = JSON.stringify(db.rows("SELECT * FROM external_api_calls"));
+    db.exec(readSql("migrations/0005_runtime_refresh_tokens.sql"));
     db.exec(readSql("scripts/scrub-legacy-api-logs.sql"));
     db.exec(readSql("scripts/scrub-legacy-api-logs.sql"));
     expect(JSON.stringify(db.rows("SELECT * FROM external_api_calls"))).toBe(before);
@@ -80,49 +78,48 @@ describe("remote stage-plugin-db state", () => {
   });
 });
 
-describe("new log rows", () => {
-  it("LOG_RAW_REQUESTS = \"true\": request logged exactly as sent, response tokens still redacted", async () => {
-    const db = migratedDb();
-    const env = makeEnv(db);
-    const set = tokenSet();
-    fakeFetch(() => jsonRes(200, envelope(set)));
-    const { ctx, flush } = makeCtx();
-    await exchangeLaunchCode(env, ctx, "LAUNCH-CODE-1");
-    await flush();
-    const row = db.rows("SELECT * FROM external_api_calls")[0];
-    expect(JSON.parse(row.request_body)).toEqual({ launchCode: "LAUNCH-CODE-1", clientId: env.DIDAR_CLIENT_ID, clientSecret: env.DIDAR_CLIENT_SECRET });
-    expect(JSON.parse(row.request_headers)).toEqual({ "content-type": "application/json" });
-    expect(row.request_url).toBe(`${env.MARKETPLACE_URL}/api/v1/runtime/token`);
-    expect(row.redaction_version).toBe(3);
-    for (const s of [set.accessToken, set.refreshToken, "server-cookie-secret"]) expect(db.nonRequestLog()).not.toContain(s);
+describe("0006: JWT-only sessions", () => {
+  it("scrubs v3 raw logs and legacy credentials while preserving installation data and redacted v2 logs", () => {
+    const db = migratedDb("0005_runtime_refresh_tokens.sql");
+    db.exec(`
+      INSERT INTO installations (biz_domain_id, api_key_encrypted) VALUES ('biz', 'installed-credential');
+      INSERT INTO runtime_sessions (session_id_hash, token_hash, expires_at, payload, launch_code_hash, access_token_encrypted)
+        VALUES ('session', 'tokenhash', 2000000000, '{"token":"${LEGACY_TOKEN}"}', 'legacy-hash', 'encrypted-rt');
+      INSERT INTO runtime_refresh_tokens (session_id, expires_at, refresh_token_encrypted)
+        VALUES (1, 2000000000, 'encrypted-refresh');
+      INSERT INTO rate_limits (rate_key, route_key, window_start, request_query, request_headers)
+        VALUES ('ip:x', '/didar/json-modal', 1, 'launchCode=secret', 'Authorization: Bearer ${LEGACY_TOKEN}');
+      INSERT INTO external_api_calls (service, request_started_at, request_method, request_url, request_body, redaction_version)
+        VALUES ('v3', '2026-11-14', 'POST', 'https://marketplace/x?apikey=LEGACYKEY', '{"clientSecret":"${LEGACY_SECRET}"}', 3),
+               ('v2', '2026-11-14', 'POST', 'https://marketplace/x', '{"clientSecret":"[REDACTED]"}', 2);
+    `);
+    db.exec(readSql("migrations/0006_jwt_only_launch.sql"));
+    for (const secret of [LEGACY_TOKEN, "encrypted-rt", "encrypted-refresh", "LEGACYKEY", LEGACY_SECRET]) {
+      expect(db.dump(["external_api_calls", "runtime_sessions", "runtime_refresh_tokens", "rate_limits"])).not.toContain(secret);
+    }
+    expect(db.rows("SELECT api_key_encrypted FROM installations")).toEqual([{ api_key_encrypted: "installed-credential" }]);
+    expect(db.rows("SELECT request_body FROM external_api_calls WHERE service = 'v2'")).toEqual([{ request_body: '{"clientSecret":"[REDACTED]"}' }]);
+    db.exec(`INSERT INTO external_api_calls (service, request_started_at, request_method, request_url, request_body, redaction_version)
+      VALUES ('late-v3', '2026-11-14', 'POST', 'https://marketplace/x?apikey=LEGACYKEY', '${LEGACY_SECRET}', 3);
+      INSERT INTO runtime_sessions (session_id_hash, token_hash, expires_at, access_token_encrypted)
+        VALUES ('late-session', 'late-tokenhash', 2000000000, 'late-legacy-credential');
+      UPDATE rate_limits SET request_query = 'launchCode=late-legacy-credential'`);
+    db.exec(readSql("scripts/scrub-legacy-api-logs.sql"));
+    const tables = ["external_api_calls", "rate_limits", "runtime_sessions", "runtime_refresh_tokens"];
+    const after = db.dump(tables);
+    expect(after).not.toContain(LEGACY_SECRET);
+    expect(after).not.toContain("late-legacy-credential");
+    db.exec(readSql("scripts/scrub-legacy-api-logs.sql"));
+    expect(db.dump(tables)).toBe(after);
   });
 
-  it("LOG_RAW_REQUESTS = \"false\": tokens redacted everywhere; error.code and traceId kept on failure", async () => {
+  it("cleans expired local sessions and consumed launch IDs at their independent expiry", async () => {
     const db = migratedDb();
-    const env = makeEnv(db, { LOG_RAW_REQUESTS: "false" });
-    const set = tokenSet();
-    fakeFetch(() => jsonRes(200, envelope(set)));
-    const { ctx, flush } = makeCtx();
-    expect(await exchangeLaunchCode(env, ctx, "LAUNCH-CODE-1")).not.toBeNull();
-    fakeFetch(() => jsonRes(401, errorEnvelope("LAUNCH_CODE_INVALID", "trace-9")));
-    expect(await exchangeLaunchCode(env, ctx, "LAUNCH-CODE-2")).toBeNull();
-    await flush();
-    const rows = db.rows("SELECT * FROM external_api_calls ORDER BY id");
-    const all = JSON.stringify(rows);
-    for (const s of [set.accessToken, set.refreshToken, "LAUNCH-CODE-1", "LAUNCH-CODE-2", env.DIDAR_CLIENT_SECRET, "server-cookie-secret"]) expect(all).not.toContain(s);
-    expect(rows.every((r) => r.redaction_version === 2)).toBe(true);
-    expect(JSON.parse(rows[0].response_body).data.refreshTokenExpiresAt).toBe(set.refreshTokenExpiresAt);
-    expect(rows[1]).toMatchObject({ error_code: "LAUNCH_CODE_INVALID", trace_id: "trace-9" });
-    expect(JSON.parse(rows[1].response_body).error.code).toBe("LAUNCH_CODE_INVALID");
-  });
-
-  it("daily cleanup keeps a live refreshable session past five minutes", async () => {
-    const db = migratedDb();
-    const now = Math.floor(Date.now() / 1000);
-    db.exec(`INSERT INTO runtime_sessions (session_id_hash, token_hash, expires_at, access_token_expires_at, refresh_token_expires_at)
-      VALUES ('live', 't1', ${now + 6 * 86400}, ${now - 3 * 86400}, ${now + 6 * 86400}),
-             ('old', 't2', ${now - 2 * 86400}, ${now - 2 * 86400}, NULL)`);
-    await worker.scheduled({} as ScheduledController, makeEnv(db), makeCtx().ctx);
-    expect(db.rows("SELECT session_id_hash s FROM runtime_sessions")).toEqual([{ s: "live" }]);
+    db.exec(`INSERT INTO app_launch_uses (jti_hash, expires_at) VALUES ('old', unixepoch()), ('live', unixepoch() + 600);
+      INSERT INTO app_launch_sessions (session_id_hash, kind, context_json, expires_at)
+        VALUES ('old', 'custom_panel', '{}', unixepoch() - 2), ('live', 'link', '{}', unixepoch() + 600)`);
+    await worker.scheduled({} as ScheduledController, makeEnv(db));
+    expect(db.rows("SELECT jti_hash FROM app_launch_uses")).toEqual([{ jti_hash: "live" }]);
+    expect(db.rows("SELECT session_id_hash FROM app_launch_sessions")).toEqual([{ session_id_hash: "live" }]);
   });
 });

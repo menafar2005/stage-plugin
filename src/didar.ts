@@ -1,49 +1,9 @@
-// Didar clients: marketplace (install, Runtime Token, Runtime refresh) and Didar OpenAPI (data).
-// Every outgoing call is logged to external_api_calls. With CONFIG.LOG_RAW_REQUESTS = "true" (src/config.ts) the
-// REQUEST is stored exactly as sent: URL incl. ?apikey=, all headers, raw body (client secret, install code,
-// launchCode, refresh token). Responses are always redacted (tokens, api_key). error.code and traceId stay visible.
+// Didar clients for installation and OpenAPI. Requests and responses are logged with secrets redacted.
 import { decryptSecret } from "./crypto";
 import { collectSecrets, envSecrets, Env, nowIso, redactBody, redactHeaders, redactMessage, redactUrl } from "./util";
 
-/**
- * Marks how a row was written. 2 = request and response redacted; 3 = request raw, response redacted.
- * The legacy scrub (migrations/0004, scripts/scrub-legacy-api-logs.sql) only touches rows where it is NULL.
- */
 export const REDACTION_VERSION = 2;
-export const RAW_REQUEST_VERSION = 3;
-
-const MAX_LOGGED_CHARS = 500_000; // D1 rejects rows over ~2 MB
-const clip = (s: string | null | undefined): string | null =>
-  s == null || s === "" ? null : s.length > MAX_LOGGED_CHARS ? `${s.slice(0, MAX_LOGGED_CHARS)}…[truncated ${s.length - MAX_LOGGED_CHARS} chars]` : s;
-
-/** All headers as JSON, exactly as sent. Repeated headers are joined with ", ". */
-function headersRaw(h: Headers): string {
-  const out: Record<string, string> = {};
-  h.forEach((v, k) => (out[k] = k in out ? `${out[k]}, ${v}` : v));
-  return JSON.stringify(out);
-}
 const MARKETPLACE_TIMEOUT_MS = 10_000;
-
-export interface RuntimeContext {
-  target: "extension" | "settings_page";
-  runtimeId: string;
-  location: number | null;
-  entityType: "deal" | "case" | "person" | "company" | "activity" | null; // "activity": ActivitiesList (9)
-  entityIds: string[];
-  payload: Record<string, unknown>;
-  [extra: string]: unknown; // any other field the marketplace sends is kept as-is
-}
-
-export interface RuntimeRun {
-  accessToken: string;
-  tokenType: string;
-  expiresInSeconds: number;
-  context: RuntimeContext;
-  /** One-time refresh token (new contract). Missing on older marketplace responses. */
-  refreshToken?: string | null;
-  /** Absolute UTC ISO-8601 end of the session; refreshes never extend it. */
-  refreshTokenExpiresAt?: string | null;
-}
 
 export class DidarError extends Error {
   constructor(public status: number, public code: string | null, public traceId: string | null) {
@@ -70,14 +30,6 @@ interface FetchOpts {
   timeoutMs?: number;
 }
 
-/** Thrown when the request may have reached the server but no usable answer came back (network error, timeout). */
-export class FetchFailed extends Error {
-  constructor(name: string, message: string) {
-    super(message);
-    this.name = name;
-  }
-}
-
 async function loggedFetch(env: Env, ctx: ExecutionContext, service: string, url: string, init: RequestInit, opts: FetchOpts = {}): Promise<{ status: number; body: any }> {
   const started = Date.now();
   const startedIso = nowIso();
@@ -101,14 +53,8 @@ async function loggedFetch(env: Env, ctx: ExecutionContext, service: string, url
   // Everything secret in this exchange: env secrets, values we sent, and every secret-keyed value in the reply.
   const known = [...envSecrets(env), ...(opts.secrets ?? []).filter((s): s is string => !!s), ...collectSecrets(body)];
   const reqHeaders = new Headers(init.headers);
-  const errMessage = error ? redactMessage(error.message, known) : null;
-  // Request columns: exactly as sent when LOG_RAW_REQUESTS is "true", otherwise redacted.
-  const rawRequests = env.LOG_RAW_REQUESTS === "true";
-  const reqUrl = rawRequests ? clip(url)! : redactUrl(url, known);
-  const reqHeadersLogged = rawRequests ? headersRaw(reqHeaders) : redactHeaders(reqHeaders, known);
-  const reqBody = rawRequests
-    ? clip(init.body as string | undefined)
-    : redactBody(init.body as string | undefined, { extra: opts.requestSecretKeys, known, contentType: reqHeaders.get("Content-Type") });
+  const redact = (value: string | null | undefined) => value ? redactMessage(value, known) : null;
+  const reqBody = redactBody(init.body as string | undefined, { extra: opts.requestSecretKeys, known, contentType: reqHeaders.get("Content-Type") });
   ctx.waitUntil(
     env.DB.prepare(
       `INSERT INTO external_api_calls (biz_domain_id, service, call_source, request_started_at, response_received_at, duration_ms,
@@ -118,85 +64,18 @@ async function loggedFetch(env: Env, ctx: ExecutionContext, service: string, url
     )
       .bind(
         opts.bizDomainId ?? "", service, startedIso, nowIso(), Date.now() - started,
-        init.method ?? "GET", reqUrl, reqHeadersLogged, reqBody,
-        res?.status ?? null, res?.statusText ?? null, res ? redactHeaders(res.headers, known) : null,
+        init.method ?? "GET", redactUrl(url, known), redactHeaders(reqHeaders, known), reqBody,
+        res?.status ?? null, redact(res?.statusText), res ? redactHeaders(res.headers, known) : null,
         res ? redactBody(raw, { known, contentType: res.headers.get("Content-Type") }) : null,
-        res?.ok ? 1 : 0, error?.name ?? null, errMessage, errorCodeOf(body), traceIdOf(body),
-        rawRequests ? RAW_REQUEST_VERSION : REDACTION_VERSION,
+        res?.ok ? 1 : 0, redact(error?.name), redact(error?.message), redact(errorCodeOf(body)), redact(traceIdOf(body)),
+        REDACTION_VERSION,
       )
       .run()
-      .catch((e) => console.error("external_api_calls insert failed", redactMessage((e as Error)?.message, known))),
+      .catch(() => console.error("external_api_calls insert failed")),
   );
 
-  if (error) throw new FetchFailed(error.name, errMessage ?? "fetch failed");
+  if (error) throw new Error("Didar request failed");
   return { status: res!.status, body };
-}
-
-/** Validates the `data` of a runtime token / refresh response. null when it is not usable. */
-function parseRuntimeRun(data: any, fallbackContext?: RuntimeContext): RuntimeRun | null {
-  if (!data || typeof data.accessToken !== "string" || !data.accessToken) return null;
-  const expiresIn = Number(data.expiresInSeconds);
-  if (!Number.isFinite(expiresIn) || expiresIn <= 0) return null;
-  const context = (data.context && typeof data.context === "object" ? data.context : fallbackContext) as RuntimeContext | undefined;
-  if (!context) return null;
-  context.entityIds ??= [];
-  context.payload ??= {};
-  return {
-    ...data,
-    tokenType: typeof data.tokenType === "string" ? data.tokenType : "Bearer",
-    expiresInSeconds: expiresIn,
-    context,
-    refreshToken: typeof data.refreshToken === "string" && data.refreshToken ? data.refreshToken : null,
-    refreshTokenExpiresAt: typeof data.refreshTokenExpiresAt === "string" ? data.refreshTokenExpiresAt : null,
-  };
-}
-
-/** launchCode -> Runtime Token + Runtime Context (+ refresh token). Only for starting a NEW run. null when rejected. */
-export async function exchangeLaunchCode(env: Env, ctx: ExecutionContext, launchCode: string | null): Promise<RuntimeRun | null> {
-  if (!launchCode) return null;
-  let status: number, body: any;
-  try {
-    ({ status, body } = await loggedFetch(env, ctx, "didar.runtime_token", `${env.MARKETPLACE_URL}/api/v1/runtime/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ launchCode, clientId: env.DIDAR_CLIENT_ID, clientSecret: env.DIDAR_CLIENT_SECRET }),
-    }, { secrets: [launchCode], timeoutMs: MARKETPLACE_TIMEOUT_MS }));
-  } catch (e) {
-    console.error("launch exchange failed", (e as Error).name);
-    return null; // the launchCode is one-time: never retried
-  }
-  const run = status >= 200 && status < 300 && body?.succeeded ? parseRuntimeRun(body.data) : null;
-  if (!run) console.error("launch exchange failed", status, errorCodeOf(body), traceIdOf(body));
-  return run;
-}
-
-export type RefreshResult =
-  | { kind: "ok"; run: RuntimeRun }
-  /** The marketplace answered with an error: the code says what to do. */
-  | { kind: "rejected"; status: number; code: string | null; traceId: string | null }
-  /** The request may have been processed (network error, timeout, 5xx, unreadable success): outcome unknown. */
-  | { kind: "unknown"; reason: string };
-
-/** POST /api/v1/runtime/refresh. Called once per attempt; never retried (the refresh token is one-time). */
-export async function refreshRuntimeToken(env: Env, ctx: ExecutionContext, refreshToken: string, previous: RuntimeContext, bizDomainId = ""): Promise<RefreshResult> {
-  let status: number, body: any;
-  try {
-    ({ status, body } = await loggedFetch(env, ctx, "didar.runtime_refresh", `${env.MARKETPLACE_URL}/api/v1/runtime/refresh`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refreshToken, clientId: env.DIDAR_CLIENT_ID, clientSecret: env.DIDAR_CLIENT_SECRET }),
-    }, { secrets: [refreshToken], timeoutMs: MARKETPLACE_TIMEOUT_MS, bizDomainId }));
-  } catch (e) {
-    return { kind: "unknown", reason: (e as Error).name || "FetchFailed" };
-  }
-  if (status >= 200 && status < 300) {
-    const run = body?.succeeded ? parseRuntimeRun(body.data, previous) : null;
-    // A 2xx without a usable replacement: the old token may already be spent.
-    return run?.refreshToken ? { kind: "ok", run } : { kind: "unknown", reason: "INVALID_SUCCESS_RESPONSE" };
-  }
-  const code = errorCodeOf(body);
-  if (status >= 500 && !code) return { kind: "unknown", reason: `HTTP_${status}` };
-  return { kind: "rejected", status, code, traceId: traceIdOf(body) };
 }
 
 /**
@@ -218,8 +97,7 @@ export async function installationApiKey(env: Env, bizDomainId: string): Promise
 /**
  * Didar OpenAPI (https://developers.didar.me): POST ${DIDAR_APP_URL}<path>?apikey=<installation api_key>, result
  * under `Response`. The key is the stored api_key of `bizDomainId`'s installation. There is no global key.
- * Independent of the Runtime JWT: the JWT is never sent here, and marketplace permissions are not enforced on these
- * calls. For anything done on behalf of a user, call it through sessionOpenApi (session.ts), which checks the session first.
+ * For calls on behalf of a user, sessionOpenApi (session.ts) obtains the business ID from the validated session.
  */
 export async function didarOpenApi<T = any>(env: Env, ctx: ExecutionContext, path: string, payload: unknown, bizDomainId: string): Promise<T> {
   if (!bizDomainId) throw new DidarError(0, "BIZ_DOMAIN_UNKNOWN", null);
@@ -227,15 +105,20 @@ export async function didarOpenApi<T = any>(env: Env, ctx: ExecutionContext, pat
   const url = `${env.DIDAR_APP_URL}${path}?apikey=${encodeURIComponent(apiKey)}`;
   let status: number, body: any;
   try {
-    ({ status, body } = await loggedFetch(env, ctx, `didar.openapi POST ${path}`, url, {
+    ({ status, body } = await loggedFetch(env, ctx, "didar.openapi", url, {
       method: "POST",
       headers: payload === undefined ? { Accept: "application/json" } : { "Content-Type": "application/json", Accept: "application/json" },
       body: payload === undefined ? undefined : JSON.stringify(payload),
-    }, { bizDomainId, secrets: [apiKey] }));
+    }, { bizDomainId, secrets: [apiKey, ...collectSecrets(payload)] }));
   } catch {
     throw new DidarError(0, "DIDAR_OPENAPI_UNREACHABLE", null);
   }
-  if (status < 200 || status >= 300 || !body || !("Response" in body)) throw new DidarError(status, errorCodeOf(body), traceIdOf(body));
+  if (status < 200 || status >= 300 || !body || typeof body !== "object" || !("Response" in body)) {
+    const rawCode = errorCodeOf(body);
+    const rawTraceId = traceIdOf(body);
+    const known = [...envSecrets(env), apiKey, ...collectSecrets(payload), ...collectSecrets(body)];
+    throw new DidarError(status, rawCode && redactMessage(rawCode, known), rawTraceId && redactMessage(rawTraceId, known));
+  }
   return body.Response as T;
 }
 
@@ -281,8 +164,8 @@ export async function completeInstallation(env: Env, ctx: ExecutionContext, code
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
       body: form.toString(),
     }, { requestSecretKeys: ["code"], secrets: [code], timeoutMs: MARKETPLACE_TIMEOUT_MS }));
-  } catch (e) {
-    console.error("install token request failed", (e as Error).name);
+  } catch {
+    console.error("install token request failed");
     return { ok: false, kind: "didar_service", status: 0, code: null, traceId: null };
   }
 
@@ -293,6 +176,8 @@ export async function completeInstallation(env: Env, ctx: ExecutionContext, code
   }
   const errCode = errorCodeOf(body);
   const kind = status >= 200 && status < 300 ? "unknown" : classifyInstallError(status, errCode);
-  console.error("install failed", status, errCode, traceIdOf(body));
-  return { ok: false, kind, status, code: errCode, traceId: traceIdOf(body) };
+  console.error("install failed", status, kind);
+  const known = [...envSecrets(env), code, ...collectSecrets(body)];
+  const traceId = traceIdOf(body);
+  return { ok: false, kind, status, code: errCode && redactMessage(errCode, known), traceId: traceId && redactMessage(traceId, known) };
 }

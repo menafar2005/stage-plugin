@@ -9,33 +9,40 @@ export const CONFIG = {
   DIDAR_ORIGIN: "https://stapp.didar.me",
   /** Didar OpenAPI base URL (POST <path>?apikey=...). */
   DIDAR_APP_URL: "https://stapp.didar.me",
-  /** Marketplace base URL: install token, Runtime Token and Runtime refresh. */
+  /** Marketplace base URL for the install token endpoint. */
   MARKETPLACE_URL: "https://stmarketplace.didar.me",
   /** Requests per minute per IP and route (rate_limits table). */
   RATE_LIMIT_PER_MINUTE: "120",
   /** Exactly the Callback URL registered in Developer Hub; sent as redirect_uri to /install/auth/token. */
   DIDAR_REDIRECT_URI: "https://stage-plugin.ehsan2005-ir.workers.dev/didar/callback",
-  /**
-   * "true": outgoing REQUESTS are logged to external_api_calls exactly as sent (URL incl. ?apikey=, all headers, raw
-   * body incl. client secret, install code, launchCode, refresh token). Responses stay redacted.
-   * "false": requests are redacted too. Treat external_api_calls as secret while this is "true".
-   */
-  LOG_RAW_REQUESTS: "true",
 } as const;
 
 export type AppConfig = { readonly [K in keyof typeof CONFIG]: string };
 
-/**
- * Secret values. They live in src/secrets.ts, which is git-ignored (the GitHub repo is public) and bundled into the
- * Worker on deploy. Copy src/secrets.example.ts to src/secrets.ts and fill it in. An empty string means "not set".
- */
+/** Server bindings configured in Wrangler. Route IDs must match the Marketplace registrations. */
 export interface Secrets {
   /** Developer Hub -> OAuth & access scopes. */
   DIDAR_CLIENT_ID: string;
   DIDAR_CLIENT_SECRET: string;
-  /** 32 random bytes, base64. Encrypts the installation api_key and the Runtime tokens (AES-GCM). Never change it once used. */
+  /** 32 random bytes, base64. Encrypts the installation api_key (AES-GCM). */
   ENCRYPTION_KEY: string;
   /** Developer Hub -> Share install link (used by /didar/install to add a one-time state). */
   DIDAR_INSTALLATION_URL: string;
-  // No OpenAPI key here: each BizDomain's api_key comes from its installation row (installations.api_key_encrypted).
+  DIDAR_APP_ID?: string;
+  DIDAR_RUNTIME_ID_LINK?: string;
+  DIDAR_RUNTIME_ID_CUSTOM_MODAL?: string;
+  DIDAR_RUNTIME_ID_CUSTOM_PANEL?: string;
+  DIDAR_RUNTIME_ID_JSON_MODAL?: string;
+  DIDAR_RUNTIME_ID_JSON_PANEL?: string;
+  JWT_SECRET_LINK?: string;
+  JWT_SECRET_CUSTOM_MODAL?: string;
+  JWT_SECRET_CUSTOM_PANEL?: string;
+  JWT_SECRET_JSON_MODAL?: string;
+  JWT_SECRET_JSON_PANEL?: string;
+  JWT_SECRET_SETTINGS?: string;
 }
+
+export const LAUNCH_SECRET_KEYS = [
+  "JWT_SECRET_LINK", "JWT_SECRET_CUSTOM_MODAL", "JWT_SECRET_CUSTOM_PANEL",
+  "JWT_SECRET_JSON_MODAL", "JWT_SECRET_JSON_PANEL", "JWT_SECRET_SETTINGS",
+] as const satisfies readonly (keyof Secrets)[];

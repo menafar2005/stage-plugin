@@ -1,0 +1,253 @@
+import { describe, expect, it, vi } from "vitest";
+import worker from "../src/index";
+import { sha256Hex } from "../src/util";
+import { APP_ID, BIZ, CLIENT_ID, CLIENT_SECRET, DESTINATIONS, fakeFetch, launchRequest, makeCtx, makeEnv, migratedDb, req, USER_B } from "./helpers";
+
+const ROUTES = Object.keys(DESTINATIONS) as (keyof typeof DESTINATIONS)[];
+const SECRET = "  " + "ژ".repeat(16) + "  "; // over 32 UTF-8 bytes but fewer than 32 characters
+
+describe("launch JWT", () => {
+  it.each(ROUTES)("%s uses only its route's secret and falls back only when it is unset or whitespace", async (kind) => {
+    const db = migratedDb();
+    const binding = DESTINATIONS[kind].secret;
+    const allSecrets = Object.fromEntries(ROUTES.map((route) => [
+      DESTINATIONS[route].secret, route === kind ? SECRET : `other-route-test-secret-123456789-${route}`,
+    ]));
+    const env = makeEnv(db, allSecrets);
+    const { ctx } = makeCtx();
+    const calls = fakeFetch(() => { throw new Error("unexpected external request"); });
+    const success = kind.startsWith("json_") ? 200 : 303;
+    expect((await worker.fetch((await launchRequest(kind, { key: SECRET })).request(), env, ctx)).status).toBe(success);
+    for (const key of [CLIENT_SECRET, SECRET.trim(), "wrong-signature-test-secret-123456789"]) {
+      expect((await worker.fetch((await launchRequest(kind, { key })).request(), env, ctx)).status).toBe(401);
+    }
+    const fallback = await launchRequest(kind);
+    expect((await worker.fetch(fallback.request(), { ...env, [binding]: "too-short" }, ctx)).status).toBe(503);
+    expect((await worker.fetch(fallback.request(), { ...env, [binding]: undefined }, ctx)).status).toBe(success);
+    expect((await worker.fetch((await launchRequest(kind)).request(), { ...env, [binding]: " \t " }, ctx)).status).toBe(success);
+    expect(calls).toHaveLength(0);
+  });
+
+  const now = Math.floor(Date.now() / 1000);
+  it.each([
+    ["expired", { exp: now - 1, iat: now - 300, nbf: now - 300 }],
+    ["future nbf", { nbf: now + 90 }],
+    ["future iat", { iat: now + 90 }],
+    ["missing exp", { exp: undefined }],
+    ["missing nbf", { nbf: undefined }],
+    ["missing iat", { iat: undefined }],
+    ["time as string", { iat: String(now) }],
+    ["issuer", { iss: "issuer.other" }],
+    ["audience", { aud: "client.other" }],
+    ["audience type", { aud: [CLIENT_ID] }],
+    ["purpose", { token_use: "other" }],
+    ["app", { app_id: "33333333-3333-4333-8333-333333333333" }],
+    ["runtime", { runtime_id: DESTINATIONS.custom_modal.id }],
+    ["target", { runtime_target: "settings_page" }],
+    ["installation type", { installation_id: 500 }],
+    ["jti type", { jti: ["one"] }],
+    ["jti missing", { jti: undefined }],
+    ["subject", { sub: USER_B }],
+    ["business type", { biz_domain_id: "text" }],
+    ["location type", { location: 2 }],
+    ["entity type", { entity_type: "contact" }],
+    ["entity IDs type", { entity_id: ["d1", 12] }],
+  ])("rejects %s even with a valid signature", async (_name, claims) => {
+    const db = migratedDb();
+    const launch = await launchRequest("link", { claims });
+    const response = await worker.fetch(launch.request(), makeEnv(db), makeCtx().ctx);
+    expect(response.status).toBe(401);
+    expect(db.rows("SELECT * FROM app_launch_sessions")).toHaveLength(0);
+  });
+
+  it.each([
+    { alg: "HS256", typ: "JWT" },
+    { alg: "HS256", typ: "APP-LAUNCH+JWT" },
+    { alg: "HS384", typ: "app-launch+jwt" },
+  ])("rejects header %j", async (header) => {
+    const db = migratedDb();
+    const launch = await launchRequest("link", { header });
+    expect((await worker.fetch(launch.request(), makeEnv(db), makeCtx().ctx)).status).toBe(401);
+  });
+
+  it.each(["token", "userId", "companyId", "id", "target", "location", "resource", "view", "selectedIds"])(
+    "rejects missing or repeated %s", async (key) => {
+      const db = migratedDb();
+      const env = makeEnv(db);
+      const { ctx } = makeCtx();
+      const missing = await launchRequest("link", { query: (p) => p.delete(key) });
+      const repeated = await launchRequest("link", { query: (p) => p.append(key, p.get(key)!) });
+      for (const launch of [missing, repeated]) {
+        expect((await worker.fetch(launch.request(), env, ctx)).status).toBe(key === "token" ? 401 : 400);
+      }
+      expect(db.rows("SELECT * FROM app_launch_uses")).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ["userId", USER_B], ["companyId", USER_B], ["id", "unrelated"], ["target", "settings_page"],
+    ["location", "3"], ["resource", "person"], ["view", "list"], ["selectedIds", '["another"]'], ["selectedIds", "deal-1,deal-2"],
+  ])("rejects tampered %s=%s", async (key, value) => {
+    const db = migratedDb();
+    const launch = await launchRequest("link", { query: (p) => p.set(key, value) });
+    expect((await worker.fetch(launch.request(), makeEnv(db), makeCtx().ctx)).status).toBe(400);
+  });
+
+  it("normalizes location and a scalar ID and preserves commas and Unicode in selected IDs", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db);
+    const ids = ["معامله, ۱", "🔑–2"];
+    const launch = await launchRequest("link", {
+      claims: { location: " 02", entity_id: ids }, query: (p) => p.set("location", "2"),
+    });
+    expect((await worker.fetch(launch.request(), env, makeCtx().ctx)).status).toBe(303);
+    const scalar = await launchRequest("link", { claims: { location: "9", entity_type: "activity", entity_id: ids[0] } });
+    expect((await worker.fetch(scalar.request(), env, makeCtx().ctx)).status).toBe(303);
+    const rows = db.rows("SELECT location, entity_ids FROM extension_events ORDER BY id");
+    expect(rows).toEqual([{ location: 2, entity_ids: JSON.stringify(ids) }, { location: 9, entity_ids: JSON.stringify([ids[0]]) }]);
+  });
+
+  it("rejects extension query and claims on settings, whose runtime ID is its app ID", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db);
+    const { ctx } = makeCtx();
+    for (const key of ["location", "resource", "view", "selectedIds"]) {
+      const launch = await launchRequest("settings", { query: (p) => p.set(key, "") });
+      expect((await worker.fetch(launch.request(), env, ctx)).status).toBe(400);
+    }
+    for (const claims of [{ location: null }, { entity_type: null }, { entity_id: null }, { runtime_id: DESTINATIONS.link.id }]) {
+      expect((await worker.fetch((await launchRequest("settings", { claims })).request(), env, ctx)).status).toBe(401);
+    }
+    const result = await worker.fetch((await launchRequest("settings")).request(), env, ctx);
+    expect(result.status).toBe(303);
+    expect(db.rows("SELECT runtime_id, location FROM extension_events")).toEqual([{ runtime_id: APP_ID, location: null }]);
+  });
+});
+
+describe("signed JSON", () => {
+  it("accepts the payload directly and retains types, casing and whitespace in strings", async () => {
+    const db = migratedDb();
+    const payload = {
+      assignedUserId: "rep-A", score: 40, updateRoundRobinPointer: false, followUpDate: null, note: "  سلام  ",
+      MixedCase: { items: [1, true, null, "12", { Label: "x".repeat(64) }], userId: USER_B },
+      userId: USER_B, companyId: USER_B,
+    };
+    const launch = await launchRequest("json_modal", { body: JSON.stringify(payload, null, 2) });
+    const env = makeEnv(db, { APP_ENV: "development", LAUNCH_DIAGNOSTICS: "true" });
+    const response = await worker.fetch(launch.request(), env, makeCtx().ctx);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, close: true, diagnostics: { jwt: "verified", body_sha256: "matched" } });
+    expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    const row = db.rows("SELECT * FROM extension_events")[0];
+    expect(row.biz_domain_id).toBe(BIZ);
+    expect(JSON.parse(row.payload)).toEqual(payload);
+  });
+
+  it("rejects GET, missing or invalid signed hashes, absent body, changed whitespace, invalid UTF-8 and wrong media type", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db, { APP_ENV: "development", LAUNCH_DIAGNOSTICS: "true" });
+    const { ctx } = makeCtx();
+    const launch = await launchRequest("json_modal", { body: '{"assignedUserId":"رپ"}' });
+    const utf8 = new TextEncoder().encode(launch.body);
+    const malformed = Buffer.from('{"assignedUserId":"�"}').map((b) => b === 0xef ? 0xff : b);
+    const invalidUtf8 = await launchRequest("json_modal", { body: '{"assignedUserId":"�"}' });
+    const cases = [
+      [req(launch.path), 405],
+      [launch.request({ body: null }), 400],
+      [launch.request({ body: launch.body + " " }), 400],
+      [launch.request({ body: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), utf8]) }), 400],
+      [invalidUtf8.request({ body: malformed }), 400],
+      [launch.request({ headers: { "Content-Type": "text/plain" } }), 415],
+      [(await launchRequest("json_modal", { claims: { body_sha256: undefined } })).request(), 400],
+      [(await launchRequest("json_modal", { claims: { body_sha256: "A".repeat(64) } })).request(), 400],
+      [(await launchRequest("json_modal", { body: "{" })).request(), 400],
+    ] as const;
+    for (const [request, status] of cases) expect((await worker.fetch(request, env, ctx)).status).toBe(status);
+    const changed = await worker.fetch(launch.request({ body: launch.body + " " }), env, ctx);
+    expect(await changed.json()).toMatchObject({ diagnostics: { jwt: "verified", body_sha256: "mismatch" } });
+    expect(db.rows("SELECT * FROM app_launch_uses")).toHaveLength(0);
+    expect(db.rows("SELECT * FROM extension_events")).toHaveLength(0);
+  });
+
+  it("checks JWT before even taking the request body stream, and validates schema after the hash", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db);
+    const { ctx } = makeCtx();
+    const bad = await launchRequest("json_modal", { key: "different-test-signing-secret-for-jwt" });
+    const invalid = bad.request();
+    const stream = vi.spyOn(invalid, "body", "get");
+    expect((await worker.fetch(invalid, env, ctx)).status).toBe(401);
+    expect(stream).not.toHaveBeenCalled();
+    const wrapper = await launchRequest("json_modal", { body: '{"values":{"assignedUserId":"rep"}}' });
+    const result = await worker.fetch(wrapper.request(), env, ctx);
+    expect(await result.json()).toMatchObject({ ok: false, errors: { assignedUserId: expect.any(String) } });
+    expect(db.rows("SELECT * FROM extension_events")).toHaveLength(0);
+  });
+
+  it("atomically consumes jti across concurrent requests and different valid tokens with the same jti", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db);
+    const { ctx } = makeCtx();
+    const first = await launchRequest("json_modal");
+    const second = await launchRequest("json_modal", { body: '{"assignedUserId":"rep2"}', claims: { jti: first.claims.jti } });
+    const responses = await Promise.all([first.request(), first.request(), second.request()].map((r) => worker.fetch(r, env, ctx)));
+    expect(responses.map((r) => r.status).sort()).toEqual([200, 409, 409]);
+    expect(db.rows("SELECT * FROM app_launch_uses")).toEqual([{
+      jti_hash: await sha256Hex(first.claims.jti), expires_at: first.claims.exp,
+    }]);
+    expect(db.rows("SELECT * FROM extension_events")).toHaveLength(1);
+  });
+
+  it("rolls back the jti if the atomic event write fails and sends a generic error", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db);
+    const { ctx } = makeCtx();
+    const launch = await launchRequest("json_modal");
+    db.exec(`CREATE TRIGGER fail_event BEFORE INSERT ON extension_events BEGIN SELECT RAISE(ABORT, '${launch.token}'); END`);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const failed = await worker.fetch(launch.request(), env, ctx);
+      expect(failed.status).toBe(500);
+      expect(await failed.text()).not.toContain(launch.token);
+      expect(JSON.stringify(log.mock.calls)).not.toContain(launch.token);
+      expect(db.rows("SELECT * FROM app_launch_uses")).toHaveLength(0);
+      db.exec("DROP TRIGGER fail_event");
+      expect((await worker.fetch(launch.request(), env, ctx)).status).toBe(200);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("reads JSON panel stats only for the signed business", async () => {
+    const db = migratedDb();
+    db.sqlite.prepare("INSERT INTO assignment_logs (biz_domain_id, deal_id, assigned_user_id) VALUES (?, 'a', 'rep-a'), (?, 'b', 'rep-b')")
+      .run(BIZ, USER_B);
+    const env = makeEnv(db);
+    const { ctx } = makeCtx();
+    const launch = await launchRequest("json_panel", { body: JSON.stringify({ companyId: USER_B }) });
+    const response = await worker.fetch(launch.request(), env, ctx);
+    expect(await response.json()).toMatchObject({ ok: true, data: { values: { totalAssignments: "1", lastAssignment: expect.stringContaining("rep-a") } } });
+  });
+
+  it("redacts credentials from inbound headers, query, payload, session data and diagnostics", async () => {
+    const db = migratedDb();
+    const terms = ["old-launch-code", "short-api-key", "short-auth", "header-only-secret"];
+    const otherToken = (await launchRequest("link")).token;
+    const body = JSON.stringify({
+      assignedUserId: "rep", note: `${terms[1]} ${terms[2]} ${otherToken} ${SECRET}`,
+      values: { LaunchCode: terms[0], API_Key: terms[1], Authorization: terms[2] },
+    });
+    const launch = await launchRequest("json_modal", { body, key: SECRET });
+    const env = makeEnv(db, { JWT_SECRET_JSON_MODAL: SECRET, APP_ENV: "development", LAUNCH_DIAGNOSTICS: "true" });
+    const response = await worker.fetch(launch.request({ headers: {
+      "Content-Type": "application/json", Authorization: terms[3], Referer: launch.path, "User-Agent": CLIENT_SECRET,
+    } }), env, makeCtx().ctx);
+    expect(response.status).toBe(200);
+    const output = [await response.text(), db.dump(), db.dump(["app_launch_sessions", "app_launch_uses"])].join("\n");
+    for (const term of [...terms, launch.token, otherToken, CLIENT_SECRET, SECRET]) expect(output).not.toContain(term);
+    expect(JSON.parse(db.rows("SELECT payload FROM extension_events")[0].payload).values).toEqual({
+      LaunchCode: "[REDACTED]", API_Key: "[REDACTED]", Authorization: "[REDACTED]",
+    });
+  });
+});

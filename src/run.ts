@@ -1,150 +1,192 @@
-// Shared launch flow for every extension: exchange launchCode, resolve BizDomain, record session + event in D1.
-// exchangeLaunchCode runs only to START a run. A reload of the same launch (same launchCode, already spent) or a
-// later request of an iframe run resumes the stored session from the didar_run cookie instead (see session.ts).
-import { exchangeLaunchCode, RuntimeRun } from "./didar";
-import { getValidRuntimeSessionById, insertRefreshToken, sessionColumns, sessionCookie, sessionStartedBy } from "./session";
-import { b64urlDecodeJson, Env, nowSec, randomToken, redactDeep, sha256Hex } from "./util";
+import { jwtVerify, type JWTPayload } from "jose";
+import type { Secrets } from "./config";
+import { collectSecrets, Env, envSecrets, isGuid, nowSec, redactDeep, sha256Hex } from "./util";
 
-// Didar extension locations, as returned in the Runtime Context (context.location).
-export const LOCATION = {
-  DealsList: 1,
-  DealDetail: 2,
-  PersonList: 3,
-  PersonDetail: 4,
-  CompanyList: 5,
-  CompanyDetail: 6,
-  CaseList: 7,
-  CaseDetail: 8,
-  ActivitiesList: 9,
-} as const;
-const VALID_LOCATIONS = new Set<number>(Object.values(LOCATION));
+const ROUTE_SETTINGS = {
+  link: { secret: "JWT_SECRET_LINK", runtime: "DIDAR_RUNTIME_ID_LINK" },
+  custom_modal: { secret: "JWT_SECRET_CUSTOM_MODAL", runtime: "DIDAR_RUNTIME_ID_CUSTOM_MODAL" },
+  custom_panel: { secret: "JWT_SECRET_CUSTOM_PANEL", runtime: "DIDAR_RUNTIME_ID_CUSTOM_PANEL" },
+  json_modal: { secret: "JWT_SECRET_JSON_MODAL", runtime: "DIDAR_RUNTIME_ID_JSON_MODAL" },
+  json_panel: { secret: "JWT_SECRET_JSON_PANEL", runtime: "DIDAR_RUNTIME_ID_JSON_PANEL" },
+  settings: { secret: "JWT_SECRET_SETTINGS", runtime: "DIDAR_APP_ID" },
+} as const satisfies Record<string, { secret: keyof Secrets; runtime: keyof Secrets }>;
 
-export type ExtensionKind ="link" | "json_modal" | "custom_modal" | "json_panel" | "custom_panel" | "settings";
+export type ExtensionKind = keyof typeof ROUTE_SETTINGS;
+export type PageKind = Extract<ExtensionKind, "link" | "custom_modal" | "custom_panel" | "settings">;
+const ENTITY_TYPES = ["deal", "person", "company", "case", "activity"] as const;
+type EntityType = typeof ENTITY_TYPES[number];
+const ENTITY_PARAMS = ["location", "resource", "view", "selectedIds"] as const;
+const CLOCK_SKEW_SECONDS = 5;
+const JWT_TYPE = "app-launch+jwt";
+const ISSUER = "Didar.Marketplace.AppLaunch";
 
-const INVALID_RUN = "این اجرا معتبر نیست یا منقضی شده؛ اکستنشن را دوباره از دیدار باز کن.";
-
-export interface StartedRun extends RuntimeRun {
-  bizDomainId: string | null; // null when neither the token nor the Didar OpenAPI gave the tenant
-  bizDomainTitle: string | null; // the Didar OpenAPI has no BizDomain-info endpoint, so this stays null
-  sessionId: string; // raw value for the cookie; only its hash is stored
-  sessionExpiresInSeconds: number; // cookie lifetime: absolute session end when refreshable, else the JWT lifetime
-  resumed: boolean; // true when the run came from the stored session (no launchCode was exchanged)
+export interface LaunchContext {
+  userId: string;
+  bizDomainId: string;
+  appId: string;
+  installationId: string;
+  runtimeId: string;
+  target: "extension" | "settings_page";
+  location: number | null;
+  entityType: EntityType | null;
+  entityIds: string[];
+  view: "details" | "list" | null;
+  jwtExpiresAt: number;
 }
 
-export type StartResult = { ok: true; run: StartedRun } | { ok: false; status: number; message: string };
+export interface VerifiedLaunch {
+  context: LaunchContext;
+  jtiHash: string;
+  bodyHash: unknown;
+}
 
-export async function startRun(
-  req: Request,
-  env: Env,
-  ctx: ExecutionContext,
-  kind: ExtensionKind,
-  expect: { target: "extension" | "settings_page" },
-  loggedPayload?: unknown, // validated JSON-extension values; defaults to context.payload
-  opts: { resume?: boolean } = {}, // iframe pages: resume the cookie's session on reload instead of re-exchanging
-): Promise<StartResult> {
-  const url = new URL(req.url);
-  const launchCode = url.searchParams.get("launchCode");
+export const INVALID_LAUNCH = "این اجرا معتبر نیست یا منقضی شده؛ اکستنشن را دوباره از دیدار باز کن.";
+const INVALID_CONTEXT = "اطلاعات زمینه با اجرای تأییدشده همخوان نیست.";
+const WRONG_CONFIG = "تنظیمات اجرای این مقصد کامل نیست؛ با پشتیبانی اپ تماس بگیر.";
+export const REPLAYED_LAUNCH = "این اجرا قبلاً استفاده شده؛ اکستنشن را دوباره از دیدار باز کن.";
 
-  if (opts.resume) {
-    const sid = sessionCookie(req);
-    // No launchCode, or the very launchCode that started this session (already spent): resume, never re-exchange.
-    if (sid && (!launchCode || (await sessionStartedBy(env, sid, launchCode)))) return resumeRun(sid, env, ctx, kind, expect);
+type LaunchResult =
+  | { ok: true; launch: VerifiedLaunch }
+  | { ok: false; status: number; message: string; verified?: LaunchContext };
+
+const nonEmptyString = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
+const isTimestamp = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+const isEntityType = (v: unknown): v is EntityType => ENTITY_TYPES.some((type) => type === v);
+const isIdArray = (v: unknown): v is string[] => Array.isArray(v) && v.every(nonEmptyString);
+
+function single(params: URLSearchParams, key: string): string | null {
+  const values = params.getAll(key);
+  return values.length === 1 && nonEmptyString(values[0]) ? values[0] : null;
+}
+
+function normalizeLocation(value: unknown): number | null {
+  return typeof value === "string" && /^0*[1-9]$/.test(value.trim()) ? Number(value) : null;
+}
+
+function selectedIds(value: string | null): string[] | null {
+  if (value === null) return null;
+  try {
+    const ids: unknown = JSON.parse(value);
+    return isIdArray(ids) ? ids : null;
+  } catch {
+    return null;
+  }
+}
+
+export function configuredRuntimeId(env: Env, kind: ExtensionKind): string | undefined {
+  return env[ROUTE_SETTINGS[kind].runtime];
+}
+
+function verifiedContext(
+  claims: JWTPayload, appId: string, runtimeId: string, target: LaunchContext["target"], now: number,
+): LaunchContext | null {
+  const { sub, user_id, biz_domain_id, app_id, installation_id, runtime_id, runtime_target, exp, iat, nbf } = claims;
+  if (claims.token_use !== "app_launch" || !nonEmptyString(claims.jti) ||
+      !isGuid(user_id) || sub !== user_id || !isGuid(biz_domain_id) ||
+      app_id !== appId || !nonEmptyString(installation_id) || runtime_id !== runtimeId || runtime_target !== target ||
+      !isTimestamp(exp) || !isTimestamp(iat) || !isTimestamp(nbf) ||
+      exp <= now || iat > now + CLOCK_SKEW_SECONDS || iat >= exp || nbf >= exp) return null;
+
+  const base = {
+    userId: user_id, bizDomainId: biz_domain_id, appId, installationId: installation_id,
+    runtimeId, target, jwtExpiresAt: exp,
+  };
+  if (target === "settings_page") {
+    if (["location", "entity_type", "entity_id"].some((key) => Object.hasOwn(claims, key))) return null;
+    return { ...base, location: null, entityType: null, entityIds: [], view: null };
   }
 
-  const run = await exchangeLaunchCode(env, ctx, launchCode);
-  if (!run) return { ok: false, status: 401, message: INVALID_RUN };
-
-  const c = run.context;
-  if (c.target !== expect.target) return { ok: false, status: 400, message: "این آدرس برای این نوع اجرا نیست." };
-  // Extensions: location must be one of Didar's Location codes (1-9); any valid page is accepted.
-  // Settings page: Didar sends location = null by design.
-  const locationOk = c.target === "settings_page" ? c.location == null : c.location != null && VALID_LOCATIONS.has(c.location);
-  if (!locationOk) return { ok: false, status: 400, message: "محل اجرای این اکستنشن معتبر نیست." };
-
-  // Decode the token if it is a JWT. It came straight from the marketplace in exchange for our client
-  // secret, so its claims are as trustworthy as the context (the signature is not verified here).
-  const parts = run.accessToken.split(".");
-  const header = parts.length === 3 ? b64urlDecodeJson(parts[0]) : null;
-  const claims = parts.length === 3 ? b64urlDecodeJson(parts[1]) : null;
-  const num = (v: unknown) => (typeof v === "number" ? v : null);
-  const str = (v: unknown) => (v == null ? null : String(v));
-  const userId = str(claims?.["user_id"] ?? claims?.["userId"] ?? claims?.["UserId"] ?? claims?.["sub"] ?? claims?.["uid"]);
-
-  // Tenant, never from query/form: the token's biz_domain_id claim (the marketplace issues it). It selects the
-  // installation whose api_key is used for the Didar OpenAPI. Without it the run continues with bizDomainId = null,
-  // and handlers that need tenant data must check it.
-  const bizDomainId = bizDomainClaim(claims);
-  const bizDomainTitle: string | null = null;
-
-  const sessionId = randomToken(24);
-  const sessionIdHash = await sha256Hex(sessionId);
-  const now = nowSec();
-  // Tokens are encrypted (AES-GCM) and stay server-side; expires_at = absolute session end (cleanup).
-  const cols = await sessionColumns(env, run, now);
-  const ip = req.headers.get("CF-Connecting-IP");
-  const ua = req.headers.get("User-Agent");
-
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO runtime_sessions (session_id_hash, token_hash, header, payload, algorithm, token_type, user_id, biz_domain_id,
-         runtime_id, target, location, entity_type, entity_ids, issued_at, expires_at, not_before, jwt_id, token_source,
-         last_request_method, last_request_path, last_request_ip, last_request_user_agent,
-         access_token_encrypted, access_token_expires_at, refresh_token_expires_at, context_json, launch_code_hash, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
-       ON CONFLICT(token_hash) DO UPDATE SET use_count = use_count + 1, last_seen_at = CURRENT_TIMESTAMP`,
-    ).bind(
-      sessionIdHash, await sha256Hex(run.accessToken),
-      header ? JSON.stringify(header) : null, claims ? JSON.stringify(claims) : null,
-      str(header?.["alg"]), run.tokenType ?? str(header?.["typ"]), userId, bizDomainId,
-      c.runtimeId, c.target, c.location, c.entityType, JSON.stringify(c.entityIds),
-      num(claims?.["iat"]), cols.sessionExpiresAt, num(claims?.["nbf"]), str(claims?.["jti"]), kind,
-      req.method, url.pathname, ip, ua,
-      cols.accessTokenEncrypted, cols.accessTokenExpiresAt, cols.refreshTokenExpiresAt,
-      JSON.stringify(c), await sha256Hex(launchCode!),
-    ),
-    // The refresh token goes into its own table, in the same atomic batch.
-    ...(cols.refreshTokenEncrypted ? [insertRefreshToken(env, sessionIdHash, cols.refreshTokenEncrypted, cols.refreshTokenExpiresAt!)] : []),
-    env.DB.prepare(
-      `INSERT INTO extension_events (biz_domain_id, runtime_id, event_action, event_object, location, entity_ids, payload)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(bizDomainId, c.runtimeId, kind, c.entityType, c.location, JSON.stringify(c.entityIds), JSON.stringify(redactDeep(loggedPayload ?? c.payload)).slice(0, 16000)),
-  ]);
-
+  const location = normalizeLocation(claims.location);
+  const ids = nonEmptyString(claims.entity_id) ? [claims.entity_id] : claims.entity_id;
+  if (location === null || !isEntityType(claims.entity_type) || !isIdArray(ids)) return null;
   return {
-    ok: true,
-    run: { ...run, bizDomainId, bizDomainTitle, sessionId, sessionExpiresInSeconds: cols.sessionExpiresAt - now, resumed: false },
+    ...base, location, entityType: claims.entity_type, entityIds: ids,
+    view: location % 2 === 0 ? "details" : "list",
   };
 }
 
-/** Reload / follow-up of an iframe run: the stored session (refreshed if needed), never a second exchange. */
-async function resumeRun(sessionId: string, env: Env, ctx: ExecutionContext, kind: ExtensionKind, expect: { target: "extension" | "settings_page" }): Promise<StartResult> {
-  const s = await getValidRuntimeSessionById(sessionId, env, ctx);
-  if (!s.ok) return { ok: false, status: s.status, message: s.message };
-  const ses = s.session;
-  // The cookie is shared by every iframe extension: only resume a session of this same extension kind.
-  if (ses.kind !== kind || ses.context.target !== expect.target) return { ok: false, status: 401, message: INVALID_RUN };
-  const now = nowSec();
-  return {
-    ok: true,
-    run: {
-      accessToken: ses.accessToken, tokenType: ses.tokenType, expiresInSeconds: Math.max(0, ses.accessTokenExpiresAt - now),
-      context: ses.context, bizDomainId: ses.bizDomainId, bizDomainTitle: null, sessionId,
-      sessionExpiresInSeconds: Math.max(0, ses.sessionExpiresAt - now), resumed: true,
-    },
-  };
+function matchesQuery(query: URLSearchParams, context: LaunchContext): boolean {
+  if (single(query, "userId") !== context.userId || single(query, "companyId") !== context.bizDomainId ||
+      single(query, "id") !== context.runtimeId || single(query, "target") !== context.target) return false;
+  if (context.target === "settings_page") return ENTITY_PARAMS.every((key) => !query.has(key));
+
+  const ids = selectedIds(single(query, "selectedIds"));
+  return normalizeLocation(single(query, "location")) === context.location &&
+    single(query, "resource") === context.entityType && single(query, "view") === context.view &&
+    ids !== null && ids.length === context.entityIds.length && ids.every((id, i) => id === context.entityIds[i]);
 }
 
-const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const isGuid = (v: unknown): v is string => typeof v === "string" && GUID.test(v);
+export async function verifyLaunch(req: Request, env: Env, kind: ExtensionKind): Promise<LaunchResult> {
+  const query = new URL(req.url).searchParams;
+  const token = single(query, "token");
+  if (!token || query.has("launchCode")) return { ok: false, status: 401, message: INVALID_LAUNCH };
+
+  const appId = env.DIDAR_APP_ID;
+  const runtimeId = configuredRuntimeId(env, kind);
+  const dedicated = env[ROUTE_SETTINGS[kind].secret];
+  const key = new TextEncoder().encode(dedicated?.trim() ? dedicated : env.DIDAR_CLIENT_SECRET);
+  if (key.byteLength < 32 || !nonEmptyString(env.DIDAR_CLIENT_ID) || !isGuid(appId) || !nonEmptyString(runtimeId)) {
+    return { ok: false, status: 503, message: WRONG_CONFIG };
+  }
+
+  const now = nowSec();
+  let claims: JWTPayload;
+  try {
+    const jwt = await jwtVerify(token, key, {
+      algorithms: ["HS256"], issuer: ISSUER, audience: env.DIDAR_CLIENT_ID, typ: JWT_TYPE,
+      requiredClaims: ["exp", "iat", "nbf", "sub", "jti"], clockTolerance: CLOCK_SKEW_SECONDS,
+      currentDate: new Date(now * 1000),
+    });
+    if (jwt.protectedHeader.typ !== JWT_TYPE || jwt.payload.aud !== env.DIDAR_CLIENT_ID) {
+      return { ok: false, status: 401, message: INVALID_LAUNCH };
+    }
+    claims = jwt.payload;
+  } catch {
+    return { ok: false, status: 401, message: INVALID_LAUNCH };
+  }
+
+  const context = verifiedContext(claims, appId, runtimeId, kind === "settings" ? "settings_page" : "extension", now);
+  if (!context) return { ok: false, status: 401, message: INVALID_LAUNCH };
+  if (!matchesQuery(query, context)) return { ok: false, status: 400, message: INVALID_CONTEXT, verified: context };
+  return { ok: true, launch: { context, jtiHash: await sha256Hex(claims.jti!), bodyHash: claims.body_sha256 } };
+}
 
 /**
- * The token's BizDomain: the `biz_domain_id` claim (any claim whose name contains "bizdomain", any case/separator,
- * whose value is a GUID). Real Runtime Tokens carry biz_domain_id, user_id, installation_id, runtime_id, scope, ...
+ * The write immediately after the claim uses SQLite changes() in the same D1 transaction.
+ * A conflict or an expired JWT inserts zero rows, so it cannot create an event or a session.
  */
-function bizDomainClaim(claims: Record<string, unknown> | null): string | null {
-  if (!claims) return null;
-  for (const [k, v] of Object.entries(claims)) {
-    if (k.toLowerCase().replace(/[^a-z]/g, "").includes("bizdomain") && isGuid(v)) return v;
-  }
-  return null;
+export function consumeLaunch(env: Env, launch: VerifiedLaunch) {
+  const exp = launch.context.jwtExpiresAt;
+  return env.DB.prepare(
+    `INSERT INTO app_launch_uses (jti_hash, expires_at)
+     SELECT ?, ? WHERE ? > unixepoch() ON CONFLICT(jti_hash) DO NOTHING`,
+  ).bind(launch.jtiHash, exp, exp);
+}
+
+export function launchEvent(
+  env: Env, context: LaunchContext, kind: ExtensionKind, payload: Record<string, unknown> | null,
+) {
+  const { bizDomainId, runtimeId, location, entityType, entityIds } = context;
+  const data = payload && JSON.stringify(redactDeep(payload, [], [...envSecrets(env), ...collectSecrets(payload)], false));
+  return env.DB.prepare(
+    `INSERT INTO extension_events (biz_domain_id, runtime_id, event_action, event_object, location, entity_ids, payload)
+     SELECT ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
+  ).bind(bizDomainId, runtimeId, kind, entityType, location, JSON.stringify(entityIds), data);
+}
+
+export type BodyHashStatus = "matched" | "mismatch" | "missing" | "not_checked";
+
+export function launchDiagnostics(
+  env: Env, status: "verified" | "invalid" | "not_checked", context?: LaunchContext, bodyHash?: BodyHashStatus,
+) {
+  if (env.APP_ENV !== "development" || env.LAUNCH_DIAGNOSTICS !== "true") return undefined;
+  return {
+    jwt: status,
+    ...context && {
+      user_id: context.userId, biz_domain_id: context.bizDomainId, app_id: context.appId,
+      installation_id: context.installationId, runtime_id: context.runtimeId, runtime_target: context.target,
+      exp: context.jwtExpiresAt,
+    },
+    ...bodyHash && { body_sha256: bodyHash },
+  };
 }

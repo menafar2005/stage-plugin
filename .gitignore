@@ -1,7 +1,8 @@
 node_modules
 .wrangler
-.dev.vars
-.env
+.dev.vars*
+!.dev.vars.example
+.env*
 
-# Real secret values (bundled into the Worker on deploy, never committed: the repo is public)
+# Legacy local secret file
 src/secrets.ts

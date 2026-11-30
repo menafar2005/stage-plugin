@@ -1,51 +1,92 @@
-// JSON modal + JSON panel endpoints (contract: https://didar-developers-docs.ehsan2005-ir.workers.dev/api-app-endpoints#json-extension)
-// Didar calls the API endpoint with POST + JSON body { event, runtimeId, context, values }:
-//   extension.load   -> reply { ok, data: { values } }        (only when the structure has loadOnOpen: true)
-//   extension.submit -> reply { ok, message, errors?, close? } (forms only)
-// The body comes from the browser, so record ids and tenant come only from the Runtime Context (launchCode in the URL).
-// Assumption flagged in the docs: Didar appends ?launchCode= to the endpoint like for other extensions.
-//
-// Compatibility: as of 2026-11-10 the live Didar app still calls JSON endpoints with GET ?launchCode= and no body
-// (the previous contract); the form values then arrive in the Runtime Context (context.payload). Both are accepted:
-//   GET  -> modal: submit with values from context.payload; panel: load
-//   POST -> the documented { event, values } contract
-// Replies carry both `ok` (new) and `succeeded` (previous contract) so either frontend reads the result.
 import modalSchema from "../didar/json-modal.schema.json";
-import { startRun } from "./run";
-import { Env, json } from "./util";
+import { consumeLaunch, launchDiagnostics, launchEvent, REPLAYED_LAUNCH, verifyLaunch, type BodyHashStatus } from "./run";
+import { Env, json, LAUNCH_HEADERS, sha256Hex } from "./util";
 
 export function corsHeaders(env: Env): Record<string, string> {
   return {
+    ...LAUNCH_HEADERS,
     "Access-Control-Allow-Origin": env.DIDAR_ORIGIN,
     Vary: "Origin",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
   };
 }
 
-type JsonReply = { ok: boolean; message?: string; errors?: Record<string, string>; close?: boolean; data?: { values: Record<string, unknown> } };
-export const jsonReply = (env: Env, body: JsonReply, status = 200) =>
-  json({ ...body, succeeded: body.ok }, { status, headers: corsHeaders(env) });
+type JsonReply = {
+  ok: boolean;
+  message?: string;
+  errors?: Record<string, string>;
+  close?: boolean;
+  data?: { values: Record<string, unknown> };
+  diagnostics?: ReturnType<typeof launchDiagnostics>;
+};
 
-interface JsonRequest {
-  event?: string;
-  runtimeId?: string;
-  context?: { location?: number; locale?: string; entityId?: string; entityIds?: string[]; allSelected?: boolean };
-  values?: Record<string, unknown>;
+export const jsonReply = (env: Env, body: JsonReply, status = 200, extra: HeadersInit = {}) =>
+  json({ ...body, succeeded: body.ok }, { status, headers: { ...corsHeaders(env), ...extra } });
+
+const BODY_MAX_CHARS = 64 * 1024;
+const BODY_MAX_BYTES = 3 * BODY_MAX_CHARS;
+const INVALID_BODY = "بدنه‌ی درخواست JSON معتبر نیست.";
+type BodyResult =
+  | { ok: true; payload: Record<string, unknown>; hash: "matched" }
+  | { ok: false; status: number; message: string; hash: BodyHashStatus };
+
+// Request.text() strips a UTF-8 BOM and replaces malformed sequences. Reject both before decoding so
+// re-encoding the text for SHA-256 always reproduces every original byte. The stream enforces the size limit.
+function checkedBody(req: Request): Request {
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let first = true;
+  let bytes = 0;
+  const stream = req.body!.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      bytes += chunk.byteLength;
+      if (bytes > BODY_MAX_BYTES) throw new RangeError("JSON body exceeds the size limit");
+      const text = utf8.decode(chunk, { stream: true });
+      if (first && text) {
+        if (text.startsWith("\uFEFF")) throw new Error("Unexpected BOM");
+        first = false;
+      }
+      controller.enqueue(chunk);
+    },
+    flush() {
+      utf8.decode();
+    },
+  }));
+  const init = { method: "POST", body: stream, duplex: "half" };
+  return new Request(req.url, init);
 }
 
-async function readBody(req: Request): Promise<JsonRequest | null> {
-  const raw = await req.text();
-  if (raw.length > 64 * 1024) return null;
-  try {
-    const body = JSON.parse(raw);
-    return body && typeof body === "object" && !Array.isArray(body) ? body : null;
-  } catch {
-    return null;
+async function readSignedPayload(req: Request, signedHash: unknown): Promise<BodyResult> {
+  if (typeof signedHash !== "string" || !/^[0-9a-f]{64}$/.test(signedHash)) {
+    return { ok: false, status: 400, message: "هش معتبر بدنه در JWT وجود ندارد.", hash: "missing" };
   }
+  const type = req.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+  if (type !== "application/json") {
+    return { ok: false, status: 415, message: "نوع محتوای درخواست باید application/json باشد.", hash: "not_checked" };
+  }
+  if (!req.body) return { ok: false, status: 400, message: INVALID_BODY, hash: "not_checked" };
+  let raw: string;
+  try {
+    const body = checkedBody(req);
+    raw = await body.text();
+  } catch (e) {
+    return { ok: false, status: e instanceof RangeError ? 413 : 400, message: INVALID_BODY, hash: "not_checked" };
+  }
+  if (raw.length > BODY_MAX_CHARS) return { ok: false, status: 413, message: INVALID_BODY, hash: "not_checked" };
+  if (await sha256Hex(raw) !== signedHash) {
+    return { ok: false, status: 400, message: "هش بدنه با JWT همخوان نیست.", hash: "mismatch" };
+  }
+  try {
+    const payload: unknown = JSON.parse(raw);
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      return { ok: true, payload: payload as Record<string, unknown>, hash: "matched" };
+    }
+  } catch {
+    // The signature and hash may be valid even when the bytes are invalid JSON.
+  }
+  return { ok: false, status: 400, message: INVALID_BODY, hash: "matched" };
 }
 
-// ---------- Validation driven by the same structure file Didar renders ----------
 type Text = string | Record<string, string>;
 interface Item {
   type: string;
@@ -61,137 +102,107 @@ interface Item {
   options?: { label: Text; value: string | number | boolean }[];
 }
 const INPUT_TYPES = new Set(["text", "textarea", "number", "date", "select", "radio", "checkbox"]);
-const allItems = (doc: { sections: { items: Item[] }[] }) => doc.sections.flatMap((s) => s.items);
-const MODAL_ITEMS = allItems(modalSchema as never).filter((i) => INPUT_TYPES.has(i.type) && i.key);
+const MODAL_ITEMS: Item[] = modalSchema.sections.flatMap((section) => section.items).filter((item) =>
+  INPUT_TYPES.has(item.type) && "key" in item,
+);
 
-const fa = (t: Text | undefined, fallback: string) => (typeof t === "string" ? t : t?.fa ?? t?.en ?? fallback);
+function validateField(item: Item, raw: unknown, name: string): string | undefined {
+  if (raw == null || (typeof raw === "string" && !raw.trim())) {
+    if (item.required && (raw !== undefined || item.defaultValue === undefined)) return `«${name}» الزامی است.`;
+    return;
+  }
 
-/** Server-side re-validation of submit values (Didar's UI checks are not a security boundary). */
-export function validateValues(items: Item[], input: Record<string, unknown>) {
-  const values: Record<string, unknown> = {};
+  switch (item.type) {
+    case "text":
+    case "textarea": {
+      if (typeof raw !== "string") return `«${name}» باید متن باشد.`;
+      const length = raw.trim().length;
+      if (item.minLength != null && length < item.minLength) return `«${name}» حداقل ${item.minLength} کاراکتر است.`;
+      if (item.maxLength != null && length > item.maxLength) return `«${name}» حداکثر ${item.maxLength} کاراکتر است.`;
+      return;
+    }
+    case "number":
+      if (typeof raw !== "number" || !Number.isFinite(raw)) return `«${name}» باید عدد باشد.`;
+      if (item.min != null && raw < item.min) return `«${name}» نباید کمتر از ${item.min} باشد.`;
+      if (item.max != null && raw > item.max) return `«${name}» نباید بیشتر از ${item.max} باشد.`;
+      return;
+    case "date":
+      if (typeof raw !== "string" || Number.isNaN(Date.parse(raw))) return `«${name}» تاریخ معتبر نیست.`;
+      return;
+    case "select":
+    case "radio":
+      if (!item.options?.some((option) => option.value === raw)) return `مقدار «${name}» در گزینه‌ها نیست.`;
+      return;
+    case "checkbox":
+      if (typeof raw !== "boolean") return `«${name}» باید بله یا خیر باشد.`;
+      if (item.required && !raw) return `«${name}» باید تأیید شود.`;
+  }
+}
+
+function validateModal(payload: Record<string, unknown>): Record<string, string> {
   const errors: Record<string, string> = {};
-  for (const it of items) {
-    const key = it.key!;
-    const name = fa(it.label, key);
-    let raw = it.readOnly ? it.defaultValue : input[key];
-    const empty = raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "");
-    if (empty) {
-      // A missing value falls back to defaultValue (Didar pre-fills it in the UI); required fails only without one.
-      if (it.required && it.type !== "checkbox" && it.defaultValue === undefined) errors[key] = `«${name}» الزامی است.`;
-      raw = it.defaultValue ?? (it.type === "checkbox" ? false : null);
-      if (it.type === "checkbox" && it.required && raw !== true) errors[key] = `«${name}» باید تأیید شود.`;
-      values[key] = raw;
-      continue;
-    }
-    switch (it.type) {
-      case "text":
-      case "textarea": {
-        if (typeof raw !== "string") { errors[key] = `«${name}» باید متن باشد.`; break; }
-        const v = raw.trim();
-        if (it.minLength != null && v.length < it.minLength) errors[key] = `«${name}» حداقل ${it.minLength} کاراکتر است.`;
-        else if (it.maxLength != null && v.length > it.maxLength) errors[key] = `«${name}» حداکثر ${it.maxLength} کاراکتر است.`;
-        values[key] = v;
-        break;
-      }
-      case "number": {
-        const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : NaN;
-        if (!Number.isFinite(n)) errors[key] = `«${name}» باید عدد باشد.`;
-        else if (it.min != null && n < it.min) errors[key] = `«${name}» نباید کمتر از ${it.min} باشد.`;
-        else if (it.max != null && n > it.max) errors[key] = `«${name}» نباید بیشتر از ${it.max} باشد.`;
-        values[key] = n;
-        break;
-      }
-      case "date": {
-        // Didar has not published the date value format; accept any string Date can parse and keep it as sent.
-        if (typeof raw !== "string" || Number.isNaN(Date.parse(raw))) errors[key] = `«${name}» تاریخ معتبر نیست.`;
-        values[key] = raw;
-        break;
-      }
-      case "select":
-      case "radio": {
-        if (!(it.options ?? []).some((o) => o.value === raw)) errors[key] = `مقدار «${name}» در گزینه‌ها نیست.`;
-        values[key] = raw;
-        break;
-      }
-      case "checkbox": {
-        const b = raw === true || raw === "true" ? true : raw === false || raw === "false" ? false : null;
-        if (b === null) errors[key] = `«${name}» باید بله یا خیر باشد.`;
-        else if (it.required && !b) errors[key] = `«${name}» باید تأیید شود.`;
-        values[key] = b;
-        break;
-      }
-    }
+  for (const item of MODAL_ITEMS) {
+    const key = item.key!;
+    const label = item.label;
+    const name = typeof label === "string" ? label : label?.fa ?? label?.en ?? key;
+    const error = validateField(item, item.readOnly ? item.defaultValue : payload[key], name);
+    if (error) errors[key] = error;
   }
-  return { values, errors };
+  return errors;
 }
 
-const INVALID_RUN = "این اجرا معتبر نیست یا منقضی شده؛ اکستنشن را دوباره از دیدار باز کن.";
-const NO_TENANT = "اطلاعات کسب‌وکار از دیدار دریافت نشد؛ کمی بعد دوباره امتحان کن.";
-
-// ---------- JSON modal (any location the extension is registered on) ----------
-// Does nothing special: re-validates the values and stores the submission in extension_events
-// (event_action = 'json_modal', with location, entity type, entity ids and the values). Works without a tenant.
-export async function jsonModal(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  const legacy = req.method === "GET"; // live Didar today: GET ?launchCode=, values in context.payload
-  const body: JsonRequest | null = legacy ? { event: "extension.submit" } : await readBody(req);
-  if (!body) return jsonReply(env, { ok: false, message: "بدنه‌ی درخواست JSON معتبر نیست." }, 400);
-
-  if (body.event === "extension.load") {
-    // loadOnOpen is false in json-modal.schema.json; answer anyway with the defaults (no launchCode is consumed).
-    return jsonReply(env, { ok: true, data: { values: { status: "New" } } });
-  }
-  if (body.event !== "extension.submit") return jsonReply(env, { ok: false, message: "درخواست ناشناخته است." });
-  const expect = { target: "extension" as const }; // no location / entity-type restriction
-
-  let r: Awaited<ReturnType<typeof startRun>> | null = null;
-  let input = body.values ?? {};
-  if (legacy) {
-    // Values are inside the Runtime Context, so the launch has to be exchanged before validating.
-    r = await startRun(req, env, ctx, "json_modal", expect);
-    if (!r.ok) return jsonReply(env, { ok: false, message: r.message });
-    input = r.run.context.payload ?? {};
+export async function jsonExtension(req: Request, env: Env, kind: "json_modal" | "json_panel"): Promise<Response> {
+  const verified = await verifyLaunch(req, env, kind);
+  if (!verified.ok) {
+    const diagnostics = launchDiagnostics(env, verified.verified ? "verified" : "invalid", verified.verified, "not_checked");
+    return jsonReply(env, { ok: false, message: verified.message, diagnostics }, verified.status);
   }
 
-  // POST: field errors first, so the user can fix them without spending the launchCode.
-  const { values: v, errors } = validateValues(MODAL_ITEMS, input);
-  if (Object.keys(errors).length) return jsonReply(env, { ok: false, message: "بعضی از مقادیر معتبر نیستند.", errors });
+  const { launch } = verified;
+  const body = await readSignedPayload(req, launch.bodyHash);
+  const diagnostics = launchDiagnostics(env, "verified", launch.context, body.hash);
+  if (!body.ok) return jsonReply(env, { ok: false, message: body.message, diagnostics }, body.status);
 
-  // startRun has already stored the submission in extension_events (GET: the context payload; POST: validated values).
-  r ??= await startRun(req, env, ctx, "json_modal", expect, v);
-  if (!r.ok) return jsonReply(env, { ok: false, message: r.message });
-  return jsonReply(env, { ok: true, message: "اطلاعات ثبت شد.", close: true });
-}
+  const modal = kind === "json_modal";
+  if (modal) {
+    const errors = validateModal(body.payload);
+    // Didar shows per-field validation errors through its JSON response contract.
+    if (Object.keys(errors).length) {
+      return jsonReply(env, { ok: false, message: "بعضی از مقادیر معتبر نیستند.", errors, diagnostics });
+    }
+  }
 
-// ---------- JSON panel (any valid location), layout "details" ----------
-export async function jsonPanel(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  // GET (live Didar today) is treated as extension.load; POST must say so in `event`.
-  const body: JsonRequest | null = req.method === "GET" ? { event: "extension.load" } : await readBody(req);
-  if (!body) return jsonReply(env, { ok: false, message: "بدنه‌ی درخواست JSON معتبر نیست." }, 400);
-  if (body.event !== "extension.load") return jsonReply(env, { ok: false, message: "این پنل فقط extension.load را می‌پذیرد." });
+  const statements = [
+    consumeLaunch(env, launch),
+    launchEvent(env, launch.context, kind, modal ? body.payload : null),
+  ];
+  if (!modal) {
+    const biz = launch.context.bizDomainId;
+    statements.push(
+      env.DB.prepare(`SELECT COUNT(*) AS n FROM assignment_logs WHERE biz_domain_id = ?`).bind(biz),
+      env.DB.prepare(`SELECT COUNT(*) AS n FROM assignment_logs WHERE biz_domain_id = ? AND created_at >= date('now')`).bind(biz),
+      env.DB.prepare(
+        `SELECT assigned_user_id, deal_id, created_at FROM assignment_logs WHERE biz_domain_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`,
+      ).bind(biz),
+    );
+  }
+  const [consumed, , totals, today, last] = await env.DB.batch<{
+    n?: number; assigned_user_id?: string; deal_id?: string; created_at?: string;
+  }>(statements);
+  if (consumed.meta.changes !== 1) {
+    return jsonReply(env, { ok: false, message: REPLAYED_LAUNCH, diagnostics }, 409);
+  }
+  if (modal) return jsonReply(env, { ok: true, message: "اطلاعات ثبت شد.", close: true, diagnostics });
 
-  const r = await startRun(req, env, ctx, "json_panel", { target: "extension" });
-  if (!r.ok) return jsonReply(env, { ok: false, message: r.message || INVALID_RUN });
-  const biz = r.run.bizDomainId;
-  if (!biz) return jsonReply(env, { ok: false, message: NO_TENANT });
-
-  const [totals, today, last] = await env.DB.batch<Record<string, any>>([
-    env.DB.prepare(`SELECT COUNT(*) AS n FROM assignment_logs WHERE biz_domain_id = ?`).bind(biz),
-    env.DB.prepare(`SELECT COUNT(*) AS n FROM assignment_logs WHERE biz_domain_id = ? AND created_at >= date('now')`).bind(biz),
-    env.DB.prepare(
-      `SELECT assigned_user_id, deal_id, created_at FROM assignment_logs WHERE biz_domain_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`,
-    ).bind(biz),
-  ]);
-  const row = (res: D1Result<Record<string, any>>) => res.results[0] ?? {};
-  const l = row(last);
-
-  // Keys match the `value` items in json-panel.structure.json
+  const latest = last.results[0];
   return jsonReply(env, {
     ok: true,
+    diagnostics,
     data: {
       values: {
-        totalAssignments: String(row(totals).n ?? 0),
-        todayAssignments: String(row(today).n ?? 0),
-        lastAssignment: l.deal_id ? `${l.assigned_user_id} — ${l.created_at}` : "—",
+        totalAssignments: String(totals.results[0]?.n ?? 0),
+        todayAssignments: String(today.results[0]?.n ?? 0),
+        lastAssignment: latest?.deal_id ? `${latest.assigned_user_id} — ${latest.created_at}` : "—",
       },
     },
   });

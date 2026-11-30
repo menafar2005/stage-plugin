@@ -1,10 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { CONFIG } from "../src/config";
 import { encryptSecret } from "../src/crypto";
 import { DidarError, didarOpenApi } from "../src/didar";
 import worker from "../src/index";
 import { sessionOpenApi } from "../src/session";
-import { BIZ, envelope, FakeD1, fakeFetch, jsonRes, makeCtx, makeEnv, migratedDb, req, runCookie, tokenSet } from "./helpers";
+import { BIZ, FakeD1, fakeFetch, jsonRes, launchRequest, makeCtx, makeEnv, migratedDb, req, runCookie } from "./helpers";
 
 const OTHER_BIZ = "55555555-5555-4555-8555-555555555555";
 const KEY_A = "installation-key-of-biz-aaaa";
@@ -21,19 +21,26 @@ beforeEach(async () => {
   await install(BIZ, KEY_A);
   await install(OTHER_BIZ, KEY_B);
 });
-afterEach(() => vi.useRealTimers());
-
 describe("Didar OpenAPI with the installation's api_key (no DIDAR_API_KEY)", () => {
-  it("with LOG_RAW_REQUESTS = \"false\" the apikey is masked in the logged URL again", async () => {
+  it("masks the installation credential in outgoing logs and echoed response metadata", async () => {
+    fakeFetch(() => jsonRes(403, { error: { code: KEY_A }, traceId: KEY_A, api_key: KEY_A, extra: KEY_A }));
+    const { ctx, flush } = makeCtx();
+    await expect(didarOpenApi(makeEnv(db), ctx, "/api/Tag/GetTagList", undefined, BIZ))
+      .rejects.toMatchObject({ code: "[REDACTED]" });
+    await flush();
+    expect(db.dump(["external_api_calls"])).not.toContain(KEY_A);
+  });
+
+  it("masks the apikey in the logged URL", async () => {
     fakeFetch(() => jsonRes(200, { Response: [] }));
     const { ctx, flush } = makeCtx();
-    await didarOpenApi(makeEnv(db, { LOG_RAW_REQUESTS: "false" }), ctx, "/api/Tag/GetTagList", undefined, BIZ);
+    await didarOpenApi(makeEnv(db), ctx, "/api/Tag/GetTagList", undefined, BIZ);
     await flush();
     expect(db.dump(["external_api_calls"])).not.toContain(KEY_A);
     expect(db.rows("SELECT redaction_version v FROM external_api_calls")).toEqual([{ v: 2 }]);
   });
 
-  it("uses exactly the api_key of the given BizDomain, logs the request as sent, never sends the Runtime JWT", async () => {
+  it("uses exactly the api_key of the given BizDomain and redacts it in the request log", async () => {
     const calls = fakeFetch(() => jsonRes(200, { Response: [{ Id: 1 }] }));
     const { ctx, flush } = makeCtx();
     expect(await didarOpenApi(makeEnv(db), ctx, "/api/Tag/GetTagList", undefined, BIZ)).toEqual([{ Id: 1 }]);
@@ -42,9 +49,8 @@ describe("Didar OpenAPI with the installation's api_key (no DIDAR_API_KEY)", () 
     expect(calls[0].url).toBe(`${CONFIG.DIDAR_APP_URL}/api/Tag/GetTagList?apikey=${KEY_A}`);
     expect(calls[1].url).toContain(`apikey=${KEY_B}`);
     expect(new Headers(calls[0].init.headers).get("Authorization")).toBeNull();
-    // LOG_RAW_REQUESTS = "true": the URL is logged exactly as sent, ?apikey= included.
-    expect(db.rows("SELECT request_url u FROM external_api_calls ORDER BY id").map((r) => r.u)).toEqual([calls[0].url, calls[1].url]);
-    expect(db.nonRequestLog()).not.toContain(KEY_A);
+    expect(db.requestLog()).not.toContain(KEY_A);
+    expect(db.requestLog()).not.toContain(KEY_B);
     expect(db.rows("SELECT DISTINCT biz_domain_id b FROM external_api_calls ORDER BY b").map((r) => r.b)).toEqual([BIZ, OTHER_BIZ].sort()); // logged under its BizDomain
   });
 
@@ -63,37 +69,40 @@ describe("Didar OpenAPI with the installation's api_key (no DIDAR_API_KEY)", () 
 
 describe("sessionOpenApi: session first, then that session's BizDomain key", () => {
   async function launch() {
-    fakeFetch(() => jsonRes(200, envelope(tokenSet())));
-    const res = await worker.fetch(req("/didar/custom-panel?launchCode=LC1"), makeEnv(db), makeCtx().ctx);
-    return runCookie(res)!;
+    const launch = await launchRequest("custom_panel");
+    const res = await worker.fetch(launch.request(), makeEnv(db), makeCtx().ctx);
+    return { cookie: runCookie(res)!, token: launch.token };
   }
 
   it("valid session: calls with its own BizDomain's key (from the token's biz_domain_id claim)", async () => {
-    const cookie = await launch();
     const calls = fakeFetch(() => jsonRes(200, { Response: { ok: 1 } }));
-    const r = await sessionOpenApi(req("/", { cookie }), makeEnv(db), makeCtx().ctx, "/api/Deal/GetDeal", { Id: "d1" });
+    const { cookie, token } = await launch();
+    const { ctx, flush } = makeCtx();
+    const r = await sessionOpenApi(req("/", { cookie }), makeEnv(db), ctx, "/api/Deal/GetDeal", { Id: "d1" });
     expect(r).toEqual({ ok: true, data: { ok: 1 } });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain(`apikey=${KEY_A}`);
     expect(calls[0].url).not.toContain(KEY_B);
+    expect(JSON.stringify(calls)).not.toContain(token);
+    expect(new Headers(calls[0].init.headers).get("Authorization")).toBeNull();
+    await flush();
+    expect(db.dump()).not.toContain(token);
   });
 
-  it("no session / revoked session: no OpenAPI call at all", async () => {
+  it("no session or expired session: no OpenAPI call at all", async () => {
     const calls = fakeFetch(() => jsonRes(200, { Response: {} }));
     const none = await sessionOpenApi(req("/"), makeEnv(db), makeCtx().ctx, "/api/Deal/GetDeal");
     expect(none).toMatchObject({ ok: false, reason: "NO_SESSION" });
 
-    const cookie = await launch();
-    db.exec(`UPDATE runtime_sessions SET status = 'revoked', status_reason = 'INSTALLATION_ACCESS_DENIED'`);
-    const calls2 = fakeFetch(() => jsonRes(200, { Response: {} }));
-    const revoked = await sessionOpenApi(req("/", { cookie }), makeEnv(db), makeCtx().ctx, "/api/Deal/GetDeal");
-    expect(revoked).toMatchObject({ ok: false, status: 403, reason: "INSTALLATION_ACCESS_DENIED" });
+    const { cookie } = await launch();
+    db.exec(`UPDATE app_launch_sessions SET expires_at = unixepoch() - 1`);
+    const expired = await sessionOpenApi(req("/", { cookie }), makeEnv(db), makeCtx().ctx, "/api/Deal/GetDeal");
+    expect(expired).toMatchObject({ ok: false, status: 401, reason: "INVALID_SESSION" });
     expect(calls).toHaveLength(0);
-    expect(calls2).toHaveLength(0);
   });
 
   it("session valid but its installation was removed: 409, nothing sent", async () => {
-    const cookie = await launch();
+    const { cookie } = await launch();
     db.exec(`DELETE FROM installations WHERE biz_domain_id = '${BIZ}'`);
     const calls = fakeFetch(() => jsonRes(200, { Response: {} }));
     const r = await sessionOpenApi(req("/", { cookie }), makeEnv(db), makeCtx().ctx, "/api/Deal/GetDeal");

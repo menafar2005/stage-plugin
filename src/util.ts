@@ -1,5 +1,4 @@
-import { AppConfig, CONFIG, Secrets } from "./config";
-import { SECRETS } from "./secrets"; // git-ignored, optional: empty when built by Cloudflare (see scripts/write-secrets.mjs)
+import { AppConfig, CONFIG, LAUNCH_SECRET_KEYS, Secrets } from "./config";
 
 /**
  * What Cloudflare provides: the D1 binding plus the secrets set on the Worker
@@ -7,24 +6,26 @@ import { SECRETS } from "./secrets"; // git-ignored, optional: empty when built 
  */
 export interface Bindings extends Partial<Record<keyof Secrets, string>> {
   DB: D1Database;
+  APP_ENV?: string;
+  LAUNCH_DIAGNOSTICS?: string;
 }
 
 /** Bindings + project config + secrets. Handlers always receive this, built per request by withConfig. */
 export type Env = Bindings & AppConfig & Secrets;
 
-const SECRET_KEYS_LIST = ["DIDAR_CLIENT_ID", "DIDAR_CLIENT_SECRET", "ENCRYPTION_KEY", "DIDAR_INSTALLATION_URL"] as const satisfies readonly (keyof Secrets)[];
-
-/**
- * Secrets: the Worker's own variable/secret (Cloudflare dashboard) wins; src/secrets.ts is the fallback, e.g. for
- * local `wrangler dev`/deploy. Plain settings always come from src/config.ts (same-named Cloudflare variables ignored).
- */
 export function withConfig(bindings: Bindings): Env {
-  const secrets = {} as Secrets;
-  for (const k of SECRET_KEYS_LIST) secrets[k] = bindings[k] || SECRETS[k] || "";
-  return { ...bindings, ...secrets, ...CONFIG };
+  return {
+    DIDAR_CLIENT_ID: "", DIDAR_CLIENT_SECRET: "", ENCRYPTION_KEY: "", DIDAR_INSTALLATION_URL: "",
+    ...bindings,
+    ...CONFIG,
+  };
 }
 
 const enc = new TextEncoder();
+
+export const LAUNCH_HEADERS = { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" };
+export const isGuid = (v: unknown): v is string =>
+  typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
 
 export const nowIso = () => new Date().toISOString();
 export const nowSec = () => Math.floor(Date.now() / 1000);
@@ -39,22 +40,17 @@ export function randomToken(bytes = 24): string {
   return btoa(String.fromCharCode(...buf)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-export function b64urlDecodeJson(part: string): Record<string, unknown> | null {
-  try {
-    const b64 = part.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(part.length / 4) * 4, "=");
-    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-    const parsed = JSON.parse(new TextDecoder().decode(bytes));
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
 export function getCookie(req: Request, name: string): string | null {
   const header = req.headers.get("Cookie") ?? "";
   for (const part of header.split(/;\s*/)) {
     const i = part.indexOf("=");
-    if (i > 0 && part.slice(0, i) === name) return decodeURIComponent(part.slice(i + 1));
+    if (i > 0 && part.slice(0, i) === name) {
+      try {
+        return decodeURIComponent(part.slice(i + 1));
+      } catch {
+        return null;
+      }
+    }
   }
   return null;
 }
@@ -86,6 +82,7 @@ export const REDACTED = "[REDACTED]";
 const SECRET_KEYS = new Set([
   "clientsecret", "launchcode", "state", "accesstoken", "refreshtoken", "idtoken", "token", "apikey", "xapikey",
   "authorization", "proxyauthorization", "cookie", "setcookie", "password", "secret", "sessionid", "didarrun",
+  "referer", "referrer",
 ]);
 
 export const normalizeKey = (k: string) => k.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -98,14 +95,14 @@ export function isSecretKey(key: string, extra: readonly string[] = []): boolean
 }
 
 /** `extra` adds keys for this call only (e.g. "code" in request bodies; error.code in responses stays visible). */
-export function redactDeep(value: unknown, extra: readonly string[] = [], known: readonly string[] = []): unknown {
-  if (Array.isArray(value)) return value.map((v) => redactDeep(v, extra, known));
+export function redactDeep(value: unknown, extra: readonly string[] = [], known: readonly string[] = [], maskOpaque = true): unknown {
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, extra, known, maskOpaque));
   if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = isSecretKey(k, extra) && v != null && v !== "" ? REDACTED : redactDeep(v, extra, known);
-    return out;
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [
+      scrubText(k, known, false), isSecretKey(k, extra) && v != null && v !== "" ? REDACTED : redactDeep(v, extra, known, maskOpaque),
+    ]));
   }
-  return typeof value === "string" ? scrubText(value, known) : value;
+  return typeof value === "string" ? scrubText(scrubPairs(value, extra), known, maskOpaque) : value;
 }
 
 /** Collects the values of every secret key in a parsed body, so they can be scrubbed from any other text too. */
@@ -113,35 +110,47 @@ export function collectSecrets(value: unknown, extra: readonly string[] = [], ou
   if (Array.isArray(value)) value.forEach((v) => collectSecrets(v, extra, out));
   else if (value && typeof value === "object") {
     for (const [k, v] of Object.entries(value)) {
-      if (isSecretKey(k, extra) && typeof v === "string" && v) out.push(v);
+      if (isSecretKey(k, extra)) collectSecretStrings(v, out);
       else collectSecrets(v, extra, out);
     }
   }
   return out;
 }
 
+function collectSecretStrings(value: unknown, out: string[]) {
+  if (typeof value === "string" && value) {
+    out.push(value);
+    const credential = /^(?:bearer|basic)\s+(\S+)$/i.exec(value)?.[1];
+    if (credential) out.push(credential);
+  } else if (value && typeof value === "object") {
+    Object.values(value).forEach((v) => collectSecretStrings(v, out));
+  }
+}
+
 /**
  * Removes every known secret value (exact match, also URL-encoded) and anything that looks like a JWT or a long
  * opaque token. Known values matter: a refresh token may contain dots or be short enough to escape the regexes.
  */
-export function scrubText(s: string, known: readonly string[] = []): string {
+export function scrubText(s: string, known: readonly string[] = [], maskOpaque = true): string {
   let out = s;
-  for (const secret of [...new Set(known)].filter((k) => k && k.length >= 6).sort((a, b) => b.length - a.length)) {
-    for (const form of new Set([secret, encodeURIComponent(secret), JSON.stringify(secret).slice(1, -1)])) out = out.split(form).join(REDACTED);
+  for (const secret of [...new Set(known)].filter(Boolean).sort((a, b) => b.length - a.length)) {
+    const encoded = encodeURIComponent(new TextDecoder().decode(enc.encode(secret)));
+    const formEncoded = new URLSearchParams({ v: secret }).toString().slice(2);
+    for (const form of new Set([secret, encoded, formEncoded, JSON.stringify(secret).slice(1, -1)])) out = out.split(form).join(REDACTED);
   }
-  return maskTokens(out);
+  return maskTokens(out, maskOpaque);
 }
 
-export function maskTokens(s: string): string {
-  return s
-    .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]*/g, "[REDACTED_JWT]")
-    .replace(/[A-Za-z0-9+_-]{40,}={0,2}/g, REDACTED); // long opaque values; dotted or short ones are caught via `known`
+function maskTokens(s: string, maskOpaque: boolean): string {
+  const jwtMasked = s.replace(/eyJ[\w-]+\.[\w-]+\.[\w-]*/g, "[REDACTED_JWT]");
+  return maskOpaque ? jwtMasked.replace(/[A-Za-z0-9+_-]{40,}={0,2}/g, REDACTED) : jwtMasked;
 }
 
 /** `key=value` / `"key":"value"` pairs for secret keys inside free text (non-JSON bodies, error messages). */
 function scrubPairs(s: string, extra: readonly string[]): string {
   return s
     .replace(/("([^"\\]{1,64})"\s*:\s*)"(?:[^"\\]|\\.)*"/g, (m, pre: string, key: string) => (isSecretKey(key, extra) ? `${pre}"${REDACTED}"` : m))
+    .replace(/(^|\n)([A-Za-z0-9_.-]{1,64}):[^\r\n]*/g, (m, sep: string, key: string) => (isSecretKey(key, extra) ? `${sep}${key}: ${REDACTED}` : m))
     .replace(/(^|[?&\s;,])([A-Za-z0-9_.-]{1,64})=([^&\s;,]*)/g, (m, sep: string, key: string) => (isSecretKey(key, extra) ? `${sep}${key}=${REDACTED}` : m));
 }
 
@@ -197,4 +206,4 @@ export function redactUrl(raw: string, known: readonly string[] = []): string {
 
 /** Secret values from the environment that must never appear in any log, whatever key they sit under. */
 export const envSecrets = (env: Partial<Env>): string[] =>
-  [env.DIDAR_CLIENT_SECRET, env.ENCRYPTION_KEY].filter((v): v is string => !!v);
+  [env.DIDAR_CLIENT_SECRET, env.ENCRYPTION_KEY, ...LAUNCH_SECRET_KEYS.map((key) => env[key])].filter((v): v is string => !!v?.trim());
