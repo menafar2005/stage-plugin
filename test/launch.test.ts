@@ -234,24 +234,25 @@ describe("signed JSON", () => {
     expect(db.rows("SELECT payload, response_body FROM extension_events")).toEqual([{ payload: launch.body, response_body: rawReply }]);
   });
 
-  it("redacts credentials from inbound headers, query, payload, session data and diagnostics", async () => {
+  it("stores signed bodies containing credentials exactly and keeps headers, query and diagnostics separate", async () => {
     const db = migratedDb();
     const terms = ["old-launch-code", "short-api-key", "short-auth", "header-only-secret"];
     const otherToken = (await launchRequest("link")).token;
     const body = JSON.stringify({
       assignedUserId: "rep", note: `${terms[1]} ${terms[2]} ${terms[3]} ${otherToken} ${SECRET}`,
-      values: { LaunchCode: terms[0], API_Key: terms[1], Authorization: terms[2] },
-    });
+      values: { LaunchCode: terms[0], API_Key: terms[1], Authorization: terms[2], JWT: otherToken, ClientSecret: CLIENT_SECRET },
+    }, null, 2) + "\r\n";
     const launch = await launchRequest("json_modal", { body, key: SECRET });
     const env = makeEnv(db, { JWT_SECRET_JSON_MODAL: SECRET, APP_ENV: "development", LAUNCH_DIAGNOSTICS: "true" });
     const response = await worker.fetch(launch.request({ headers: {
-      "Content-Type": "application/json", Authorization: terms[3], Referer: launch.path, "User-Agent": CLIENT_SECRET,
+      "Content-Type": "application/json", Authorization: "header-only-bearer", Referer: launch.path, "User-Agent": CLIENT_SECRET,
     } }), env, makeCtx().ctx);
     expect(response.status).toBe(200);
-    const output = [await response.text(), db.dump(), db.dump(["app_launch_sessions", "app_launch_uses"])].join("\n");
-    for (const term of [...terms, launch.token, otherToken, CLIENT_SECRET, SECRET]) expect(output).not.toContain(term);
-    expect(JSON.parse(db.rows("SELECT payload FROM extension_events")[0].payload).values).toEqual({
-      LaunchCode: "[REDACTED]", API_Key: "[REDACTED]", Authorization: "[REDACTED]",
-    });
+    const rawReply = await response.text();
+    const [{ payload, response_body }] = db.rows("SELECT payload, response_body FROM extension_events");
+    expect(payload).toBe(body);
+    expect(response_body).toBe(rawReply);
+    const metadata = [rawReply, db.dump(["rate_limits", "app_launch_sessions", "app_launch_uses"])].join("\n");
+    for (const term of [...terms, launch.token, otherToken, CLIENT_SECRET, SECRET, "header-only-bearer"]) expect(metadata).not.toContain(term);
   });
 });

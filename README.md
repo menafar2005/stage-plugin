@@ -36,7 +36,7 @@ is `stage-plugin-db`. Register these paths on the Worker's HTTPS origin in Devel
   it. A change to whitespace or key order invalidates the hash. Use a JSON body for the panel as
   well, for example `{}`, signed over those exact bytes. CORS allows `POST` and `Content-Type`
   from the configured Didar origin. Accepted modal and panel events retain the original request body
-  and the exact JSON response text, with credential values masked, in `extension_events.payload`
+  and the exact JSON response text in `extension_events.payload`
   and `extension_events.response_body`.
 - Page session creation and accepted JSON operations atomically claim the hash of `jti` and write
   their event in D1. Subsequent use returns 409. An invalid JWT, context, body or form never consumes
@@ -119,13 +119,15 @@ launch contract provides no ongoing Marketplace permission check during that ses
 ## Logs and migration
 
 The Worker records API request and response text as sent and received, including spacing, key order,
-JSON number spelling and form encoding. It masks credential values. New rows use `redaction_version = 4`.
+JSON number spelling, form encoding and any credentials present in those bodies.
+New API log rows use `redaction_version = 5`.
 Regular bodies are stored in `external_api_calls.request_body` and `external_api_calls.response_body`.
 If the combined body size approaches D1's row limit, read the full text from
 `external_api_call_body_parts` using the call ID and body kind, ordered by `part_index`, and join the
 parts with no separator. The parts expire with their API call row. Historic rows retain their existing content.
 [D1 size limits](https://developers.cloudflare.com/d1/platform/limits/)
 
+The Worker masks credentials in separately logged URLs, headers and error metadata.
 The Worker keeps minimal inbound rate-limit metadata. Wrangler disables invocation logs and traces
 and enables query-string redaction. Migration 0006 removes old stored runtime
 credentials and scrubs the version 3 log rows that used to capture raw requests. After the authorized

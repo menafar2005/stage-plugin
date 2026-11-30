@@ -1,6 +1,6 @@
 import modalSchema from "../didar/json-modal.schema.json";
 import { consumeLaunch, launchDiagnostics, launchEvent, REPLAYED_LAUNCH, verifyLaunch, type BodyHashStatus } from "./run";
-import { collectSecrets, Env, envSecrets, json, LAUNCH_HEADERS, redactBody, sha256Hex } from "./util";
+import { Env, json, LAUNCH_HEADERS, sha256Hex } from "./util";
 
 export function corsHeaders(env: Env): Record<string, string> {
   return {
@@ -175,12 +175,10 @@ export async function jsonExtension(req: Request, env: Env, kind: "json_modal" |
   const reply = modal
     ? jsonReply(env, { ok: true, message: "اطلاعات ثبت شد.", close: true, diagnostics })
     : jsonReply(env, { ok: true, diagnostics, data: { values: await panelValues(env, launch.context.bizDomainId) } });
-  const known = [...envSecrets(env), ...collectSecrets(Object.fromEntries(req.headers))];
-  const requestBody = redactBody(body.raw, { known });
-  const responseBody = redactBody(await reply.clone().text(), { known });
+  const responseBody = await reply.clone().text();
   const [consumed] = await env.DB.batch([
     consumeLaunch(env, launch),
-    launchEvent(env, launch.context, kind, requestBody, responseBody),
+    launchEvent(env, launch.context, kind, body.raw, responseBody),
   ]);
   if (consumed.meta.changes !== 1) {
     return jsonReply(env, { ok: false, message: REPLAYED_LAUNCH, diagnostics }, 409);

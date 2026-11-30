@@ -51,15 +51,12 @@ describe("install callback (POST /install/auth/token)", () => {
     // Not in the new response: nothing invented.
     expect([row.installation_id, row.app_public_id, row.installed_at]).toEqual([null, null, null]);
 
-    // Credentials are redacted in both directions.
-    const req = db.requestLog();
-    expect(req).toContain("grant_type=authorization_code");
-    for (const s of [CODE, CLIENT_SECRET]) expect(req).not.toContain(s);
-    const rest = db.nonRequestLog();
-    expect(rest).not.toContain(API_KEY);
-    expect(req).not.toContain(API_KEY);
-    expect(rest).not.toContain(CODE); // the incoming callback query in rate_limits stays redacted
-    expect(rest).toContain("full api access");
+    expect(db.rows("SELECT request_body, response_body FROM external_api_calls")).toEqual([{
+      request_body: c.init.body,
+      response_body: JSON.stringify({ api_key: API_KEY, scope: "full api access" }),
+    }]);
+    expect(db.dump(["rate_limits"])).not.toContain(CODE);
+    expect(body).not.toContain(API_KEY);
   });
 
   it("reinstall keeps existing data the new response does not carry", async () => {
@@ -94,8 +91,10 @@ describe("install callback (POST /install/auth/token)", () => {
     expect(body).not.toContain("نصب کامل شد");
     expect(calls).toHaveLength(1);
     expect(db.rows("SELECT * FROM installations")).toHaveLength(0);
-    expect(db.requestLog()).not.toContain(CODE);
-    expect(db.nonRequestLog()).not.toContain(CLIENT_SECRET);
+    expect(db.rows("SELECT request_body, response_body FROM external_api_calls")).toEqual([{
+      request_body: calls[0].init.body,
+      response_body: JSON.stringify(payload),
+    }]);
   });
 
   it("network error: no retry, no record", async () => {

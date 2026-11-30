@@ -22,13 +22,17 @@ beforeEach(async () => {
   await install(OTHER_BIZ, KEY_B);
 });
 describe("Didar OpenAPI with the installation's api_key (no DIDAR_API_KEY)", () => {
-  it("masks the installation credential in outgoing logs and echoed response metadata", async () => {
-    fakeFetch(() => jsonRes(403, { error: { code: KEY_A }, traceId: KEY_A, api_key: KEY_A, extra: KEY_A }));
+  it("stores credential-bearing bodies unchanged and masks the same values in logged metadata", async () => {
+    const raw = '{\r\n  "error":{"code":"' + KEY_A + '"},"traceId":"' + KEY_A + '","api_key":"' + KEY_A + '"\r\n}\n';
+    const calls = fakeFetch(() => new Response(raw, { status: 403, headers: { "X-Api-Key": KEY_A } }));
     const { ctx, flush } = makeCtx();
-    await expect(didarOpenApi(makeEnv(db), ctx, "/api/Tag/GetTagList", undefined, BIZ))
+    await expect(didarOpenApi(makeEnv(db), ctx, "/api/Tag/GetTagList", { api_key: KEY_A }, BIZ))
       .rejects.toMatchObject({ code: "[REDACTED]" });
     await flush();
-    expect(db.dump(["external_api_calls"])).not.toContain(KEY_A);
+    const [{ request_body, response_body, ...metadata }] = db.rows("SELECT * FROM external_api_calls");
+    expect(request_body).toBe(calls[0].init.body);
+    expect(response_body).toBe(raw);
+    expect(JSON.stringify(metadata)).not.toContain(KEY_A);
   });
 
   it("masks the apikey in the logged URL", async () => {
@@ -37,7 +41,7 @@ describe("Didar OpenAPI with the installation's api_key (no DIDAR_API_KEY)", () 
     await didarOpenApi(makeEnv(db), ctx, "/api/Tag/GetTagList", undefined, BIZ);
     await flush();
     expect(db.dump(["external_api_calls"])).not.toContain(KEY_A);
-    expect(db.rows("SELECT redaction_version v FROM external_api_calls")).toEqual([{ v: 4 }]);
+    expect(db.rows("SELECT redaction_version v FROM external_api_calls")).toEqual([{ v: 5 }]);
   });
 
   it("stores verbatim request and response text including the BOM, duplicate keys and long business values", async () => {
@@ -51,8 +55,20 @@ describe("Didar OpenAPI with the installation's api_key (no DIDAR_API_KEY)", () 
     ]);
   });
 
+  it("distinguishes an empty response body from an absent body", async () => {
+    const { ctx, flush } = makeCtx();
+    for (const body of [null, ""]) {
+      fakeFetch(() => new Response(body, { status: 502 }));
+      await expect(didarOpenApi(makeEnv(db), ctx, "/api/Deal/GetDeal", undefined, BIZ)).rejects.toMatchObject({ status: 502 });
+    }
+    await flush();
+    expect(db.rows("SELECT request_body, response_body FROM external_api_calls ORDER BY id")).toEqual([
+      { request_body: null, response_body: null }, { request_body: null, response_body: "" },
+    ]);
+  });
+
   it("stores oversized request and response bodies in ordered parts without splitting a Unicode character", async () => {
-    const raw = " ".repeat(249_999) + "🔑" + "الف".repeat(350_000);
+    const raw = " ".repeat(249_999) + "🔑" + "الف".repeat(350_000) + "\r\napi_key=" + KEY_A;
     const calls = fakeFetch(() => new Response(raw, { status: 502 }));
     const { ctx, flush } = makeCtx();
     await expect(didarOpenApi(makeEnv(db), ctx, "/api/Deal/GetDeal", { note: "x".repeat(90) }, BIZ)).rejects.toMatchObject({ status: 502 });

@@ -1,8 +1,8 @@
-// Didar clients for installation and OpenAPI. HTTP bodies are logged as received, with credentials redacted.
+// Didar clients for installation and OpenAPI. D1 stores the original HTTP body text.
 import { decryptSecret } from "./crypto";
-import { collectSecrets, envSecrets, Env, nowIso, redactBody, redactHeaders, redactMessage, redactUrl } from "./util";
+import { collectSecrets, envSecrets, Env, nowIso, redactHeaders, redactMessage, redactUrl } from "./util";
 
-const REDACTION_VERSION = 4;
+const REDACTION_VERSION = 5; // Redacted metadata with original request and response bodies.
 const MARKETPLACE_TIMEOUT_MS = 10_000;
 const INLINE_BODY_BYTES = 1_500_000;
 // At most 750,000 UTF-8 bytes per part, with room for D1 row overhead.
@@ -43,34 +43,36 @@ export function traceIdOf(body: any): string | null {
 
 interface FetchOpts {
   bizDomainId?: string;
-  /** Extra request-body keys to redact for this call only (e.g. "code" for the install exchange). */
-  requestSecretKeys?: string[];
-  /** Exact secret values sent in this call (they are scrubbed wherever they appear). */
+  /** Exact secret values to scrub from logged metadata. */
   secrets?: (string | null | undefined)[];
   timeoutMs?: number;
 }
 
-async function loggedFetch(env: Env, ctx: ExecutionContext, service: string, url: string, init: RequestInit, opts: FetchOpts = {}): Promise<{ status: number; body: any }> {
+async function loggedFetch(
+  env: Env, ctx: ExecutionContext, service: string, url: string,
+  init: RequestInit & { body?: string }, opts: FetchOpts = {},
+): Promise<{ status: number; body: any }> {
   const started = Date.now();
   const startedIso = nowIso();
   let res: Response | null = null;
-  let raw: string | null = null;
+  const reqBody = init.body ?? null;
+  let resBody: string | null = null;
   let error: Error | null = null;
   try {
     res = await fetch(url, { ...init, signal: init.signal ?? (opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined) });
-    if (res.body) raw = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(await res.arrayBuffer());
+    if (res.body) resBody = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(await res.arrayBuffer());
   } catch (e) {
     error = e as Error;
   }
 
   let body: any = null;
   try {
-    body = raw ? JSON.parse(raw.replace(/^\uFEFF/, "")) : null;
+    body = resBody ? JSON.parse(resBody.replace(/^\uFEFF/, "")) : null;
   } catch {
     /* non-JSON */
   }
 
-  // Everything secret in this exchange: env secrets, values we sent, and every secret-keyed value in the reply.
+  // Use known credentials to protect URL, header and error metadata.
   const reqHeaders = new Headers(init.headers);
   const known = [
     ...envSecrets(env), ...(opts.secrets ?? []).filter((s): s is string => !!s), ...collectSecrets(body),
@@ -78,8 +80,6 @@ async function loggedFetch(env: Env, ctx: ExecutionContext, service: string, url
     ...collectSecrets(res && Object.fromEntries(res.headers)),
   ];
   const redact = (value: string | null | undefined) => value ? redactMessage(value, known) : null;
-  const reqBody = redactBody(init.body as string | undefined, { extra: opts.requestSecretKeys, known, contentType: reqHeaders.get("Content-Type") });
-  const resBody = redactBody(raw, { known, contentType: res?.headers.get("Content-Type") });
   const encoder = new TextEncoder();
   const overflow = (reqBody?.length || 0) + (resBody?.length || 0) > INLINE_BODY_BYTES / 3 &&
     encoder.encode(reqBody ?? "").byteLength + encoder.encode(resBody ?? "").byteLength > INLINE_BODY_BYTES;
@@ -190,7 +190,7 @@ export async function completeInstallation(env: Env, ctx: ExecutionContext, code
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
       body: form.toString(),
-    }, { requestSecretKeys: ["code"], secrets: [code], timeoutMs: MARKETPLACE_TIMEOUT_MS }));
+    }, { secrets: [code], timeoutMs: MARKETPLACE_TIMEOUT_MS }));
   } catch {
     console.error("install token request failed");
     return { ok: false, kind: "didar_service", status: 0, code: null, traceId: null };
