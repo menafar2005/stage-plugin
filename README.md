@@ -20,14 +20,15 @@ is `stage-plugin-db`. Register these paths on the Worker's HTTPS origin in Devel
   fields and use the public app ID as the runtime ID.
 - The Worker verifies the HS256 signature and the exact JWT type `app-launch+jwt`, issuer
   `Didar.Marketplace.AppLaunch`, configured client audience, and purpose `app_launch`. It checks
-  the required claim types and the configured app and runtime IDs. `exp` is enforced as sent.
+  the required claim types and reads the app and runtime IDs from the verified JWT. Optional
+  app and runtime bindings can restrict those IDs. `exp` is enforced as sent.
   The allowance for clock skew on `iat` and `nbf` is 5 seconds.
 - The Worker matches each required query field against the signed identity and context. Locations
   2, 4, 6, 8 use `details`; 1, 3, 5, 7, 9 use `list`. The app obtains user and business IDs from
   the verified JWT. The old runtime launch, token exchange and refresh endpoints are unused.
 - Page launches set a random, HttpOnly, Secure, SameSite=None, Partitioned session cookie and
   redirect with HTTP 303 to the same path with only `?session=1`. The session expires 30 minutes
-  after creation. Reloads use the local session and recheck its configured app and route. The link
+  after creation. Reloads use the local session and recheck any configured ID restrictions. The link
   has its own cookie. The iframe cookie represents the most recently launched iframe destination
   in that browser partition. `GET /didar/session` reads that iframe session's context and absolute
   expiry. If the browser blocks partitioned cookies, the iframe cannot resume the local session.
@@ -39,8 +40,9 @@ is `stage-plugin-db`. Register these paths on the Worker's HTTPS origin in Devel
   and the exact JSON response text in `extension_events.payload`
   and `extension_events.response_body`.
 - Page session creation and accepted JSON operations atomically claim the hash of `jti` and write
-  their event in D1. Subsequent use returns 409. An invalid JWT, context, body or form never consumes
-  the launch ID. A failed D1 batch rolls back the claim and the event. The Worker performs no
+  their event in D1. Replay before expiry returns 409. A token that expires before the write returns
+  401. An invalid JWT, context, body or form never consumes the launch ID. A failed D1 batch rolls
+  back the claim and the event. The Worker performs no
   automatic retry. The daily cron clears expired sessions and replay rows.
 
 ## Configuration
@@ -51,20 +53,49 @@ install callback URL.
 
 | Destination / purpose | Wrangler secret bindings |
 |---|---|
-| App identity | `DIDAR_CLIENT_ID`, `DIDAR_APP_ID` |
-| Link | `DIDAR_RUNTIME_ID_LINK`, optional `JWT_SECRET_LINK` |
-| Custom modal | `DIDAR_RUNTIME_ID_CUSTOM_MODAL`, optional `JWT_SECRET_CUSTOM_MODAL` |
-| Custom panel | `DIDAR_RUNTIME_ID_CUSTOM_PANEL`, optional `JWT_SECRET_CUSTOM_PANEL` |
-| JSON modal | `DIDAR_RUNTIME_ID_JSON_MODAL`, optional `JWT_SECRET_JSON_MODAL` |
-| JSON panel | `DIDAR_RUNTIME_ID_JSON_PANEL`, optional `JWT_SECRET_JSON_PANEL` |
-| Settings | runtime ID from `DIDAR_APP_ID`, optional `JWT_SECRET_SETTINGS` |
+| App identity | `DIDAR_CLIENT_ID`, optional restriction `DIDAR_APP_ID` |
+| Link | Optional `DIDAR_RUNTIME_ID_LINK` and `JWT_SECRET_LINK` |
+| Custom modal | Optional `DIDAR_RUNTIME_ID_CUSTOM_MODAL` and `JWT_SECRET_CUSTOM_MODAL` |
+| Custom panel | Optional `DIDAR_RUNTIME_ID_CUSTOM_PANEL` and `JWT_SECRET_CUSTOM_PANEL` |
+| JSON modal | Optional `DIDAR_RUNTIME_ID_JSON_MODAL` and `JWT_SECRET_JSON_MODAL` |
+| JSON panel | Optional `DIDAR_RUNTIME_ID_JSON_PANEL` and `JWT_SECRET_JSON_PANEL` |
+| Settings | Signed runtime ID equals the signed app ID, optional `JWT_SECRET_SETTINGS` |
 | Installation and signature fallback | `DIDAR_CLIENT_SECRET`, `DIDAR_INSTALLATION_URL`, `ENCRYPTION_KEY` |
 
-Use the public app GUID and the exact runtime ID registered for each destination. Each destination's
-optional secret must match its Marketplace `JwtSecret`. When it is absent or whitespace only, the
-Worker uses `DIDAR_CLIENT_SECRET`. A configured dedicated secret is the sole verification key for
-that route. The selected secret is used as its original UTF-8 bytes and must be at least 32 bytes.
-`ENCRYPTION_KEY` is the existing base64-encoded 32-byte AES key for installation API keys.
+The Worker reads the signing key from the destination's row in D1 `app_launch_secrets`. Each row
+stores a ciphertext bound to its destination and encrypted with the Worker's `ENCRYPTION_KEY`.
+With a distinct signing key per extension, the signed `app_id` and `runtime_id` supply launch
+identity without separate ID bindings. Extensions sharing an active signing key use separate
+expected runtime IDs to bind each token to its intended route. Ambiguous route configuration
+returns 503. Settings has its own signed `runtime_target`.
+
+If a destination has no row, the Worker checks its optional `JWT_SECRET_*` binding and then
+`DIDAR_CLIENT_SECRET` if that binding is absent or whitespace only. Using the shared client secret
+requires the expected app and runtime bindings so another destination's token cannot authorize the
+requested route. For Settings, `DIDAR_APP_ID` constrains both IDs. The selected key must match
+the destination's Marketplace `JwtSecret` and contain at least 32 UTF-8 bytes. An unreadable or
+invalid D1 key is a configuration error. A failed signature never triggers a retry with a fallback.
+`ENCRYPTION_KEY` is the existing base64-encoded 32-byte AES key for both installation API keys and
+launch signing keys in D1.
+
+### Store or rotate one destination's key
+
+After applying migration 0009, run the following from the project directory in PowerShell 7
+with Node.js 24. Use `--local` for the local D1. Replace `link` with `custom_modal`, `custom_panel`,
+`json_modal`, `json_panel` or `settings` for other destinations. Enter the matching Marketplace
+JWT secret and the `ENCRYPTION_KEY` of the same Worker at the prompts.
+
+```powershell
+& {
+  @{
+    secret = Read-Host "Marketplace JWT secret" -MaskInput
+    encryptionKey = Read-Host "Worker ENCRYPTION_KEY" -MaskInput
+  } | ConvertTo-Json -Compress | node scripts/set-jwt-secret.mjs link --remote
+}
+```
+
+Running the command again for the same destination replaces that row. A Worker running this code
+uses the updated key for subsequent launches.
 
 For local development, copy [.dev.vars.example](.dev.vars.example) to `.dev.vars` and fill in
 local bindings there. Wrangler loads the git-ignored file. Move any existing local values from
@@ -93,6 +124,7 @@ npx wrangler versions upload --secrets-file <protected-json-file>
 Apply pending migrations to the target D1 before activating the new version. Migration 0006 sets up the
 JWT-only sessions and replay protection. Migration 0007 adds JSON response storage and the table for
 large API log bodies. Migration 0008 adds request and response details to `rate_limits`.
+Migration 0009 adds per-destination launch signing secrets.
 
 ```bash
 npm run db:migrate:remote

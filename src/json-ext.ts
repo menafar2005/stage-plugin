@@ -1,5 +1,5 @@
 import modalSchema from "../didar/json-modal.schema.json";
-import { consumeLaunch, launchDiagnostics, launchEvent, REPLAYED_LAUNCH, verifyLaunch, type BodyHashStatus } from "./run";
+import { consumeLaunch, launchDiagnostics, launchEvent, rejectedLaunchUse, verifyLaunch, type BodyHashStatus } from "./run";
 import { Env, json, LAUNCH_HEADERS, sha256Hex } from "./util";
 
 export function corsHeaders(env: Env): Record<string, string> {
@@ -181,7 +181,8 @@ export async function jsonExtension(req: Request, env: Env, kind: "json_modal" |
     launchEvent(env, launch.context, kind, body.raw, responseBody),
   ]);
   if (consumed.meta.changes !== 1) {
-    return jsonReply(env, { ok: false, message: REPLAYED_LAUNCH, diagnostics }, 409);
+    const failure = await rejectedLaunchUse(env, launch);
+    return jsonReply(env, { ok: false, message: failure.message, diagnostics }, failure.status);
   }
   return reply;
 }

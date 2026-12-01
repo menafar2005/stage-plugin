@@ -1,7 +1,7 @@
 import { completeInstallation, InstallErrorKind } from "./didar";
 import { encryptSecret } from "./crypto";
 import { launchPage } from "./pages";
-import { INVALID_LAUNCH, launchDiagnostics, type PageKind, REPLAYED_LAUNCH, verifyLaunch } from "./run";
+import { INVALID_LAUNCH, launchDiagnostics, type PageKind, rejectedLaunchUse, verifyLaunch } from "./run";
 import { cookieName, createLaunchSession, getValidRuntimeSession, SESSION_TTL_SECONDS } from "./session";
 import { Env, getCookie, iframeCookie, isGuid, json, LAUNCH_HEADERS, randomToken, text } from "./util";
 
@@ -107,7 +107,8 @@ export async function pageExtension(
   const { launch } = verified;
   const sid = await createLaunchSession(env, kind, launch);
   if (!sid) {
-    return launchPage(frameAncestor, REPLAYED_LAUNCH, 409, launchDiagnostics(env, "verified", launch.context));
+    const failure = await rejectedLaunchUse(env, launch);
+    return launchPage(frameAncestor, failure.message, failure.status, launchDiagnostics(env, "verified", launch.context));
   }
   return new Response(null, {
     status: 303,

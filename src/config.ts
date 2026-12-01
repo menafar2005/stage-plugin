@@ -19,12 +19,12 @@ export const CONFIG = {
 
 export type AppConfig = { readonly [K in keyof typeof CONFIG]: string };
 
-/** Server bindings configured in Wrangler. Route IDs must match the Marketplace registrations. */
+/** Server bindings configured in Wrangler. Optional ID bindings restrict the signed Marketplace context. */
 export interface Secrets {
   /** Developer Hub -> OAuth & access scopes. */
   DIDAR_CLIENT_ID: string;
   DIDAR_CLIENT_SECRET: string;
-  /** 32 random bytes, base64. Encrypts the installation api_key (AES-GCM). */
+  /** 32 random bytes, base64. Encrypts installation API keys and D1 launch signing secrets (AES-GCM). */
   ENCRYPTION_KEY: string;
   /** Developer Hub -> Share install link (used by /didar/install to add a one-time state). */
   DIDAR_INSTALLATION_URL: string;

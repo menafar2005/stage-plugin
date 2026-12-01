@@ -1,5 +1,6 @@
 import { jwtVerify, type JWTPayload } from "jose";
 import type { Secrets } from "./config";
+import { decryptSecret, launchSecretContext } from "./crypto";
 import { Env, isGuid, nowSec, sha256Hex } from "./util";
 
 const ROUTE_SETTINGS = {
@@ -43,7 +44,7 @@ export interface VerifiedLaunch {
 export const INVALID_LAUNCH = "این اجرا معتبر نیست یا منقضی شده؛ اکستنشن را دوباره از دیدار باز کن.";
 const INVALID_CONTEXT = "اطلاعات زمینه با اجرای تأییدشده همخوان نیست.";
 const WRONG_CONFIG = "تنظیمات اجرای این مقصد کامل نیست؛ با پشتیبانی اپ تماس بگیر.";
-export const REPLAYED_LAUNCH = "این اجرا قبلاً استفاده شده؛ اکستنشن را دوباره از دیدار باز کن.";
+const REPLAYED_LAUNCH = "این اجرا قبلاً استفاده شده؛ اکستنشن را دوباره از دیدار باز کن.";
 
 type LaunchResult =
   | { ok: true; launch: VerifiedLaunch }
@@ -73,26 +74,66 @@ function selectedIds(value: string | null): string[] | null {
   }
 }
 
-export function configuredRuntimeId(env: Env, kind: ExtensionKind): string | undefined {
-  return env[ROUTE_SETTINGS[kind].runtime];
+function configuredRuntimeId(env: Env, kind: ExtensionKind): string | undefined {
+  return env[ROUTE_SETTINGS[kind].runtime]?.trim();
+}
+
+export function matchesConfiguredLaunchIds(env: Env, kind: ExtensionKind, context: LaunchContext): boolean {
+  const appId = env.DIDAR_APP_ID?.trim();
+  const runtimeId = configuredRuntimeId(env, kind);
+  return (!appId || context.appId === appId) && (!runtimeId || context.runtimeId === runtimeId);
+}
+
+async function resolveLaunchSecret(env: Env, kind: ExtensionKind, encrypted?: string): Promise<string | null> {
+  if (encrypted === undefined) {
+    const dedicated = env[ROUTE_SETTINGS[kind].secret];
+    return dedicated?.trim() ? dedicated : env.DIDAR_CLIENT_SECRET;
+  }
+  try {
+    return await decryptSecret(env.ENCRYPTION_KEY, encrypted, launchSecretContext(kind));
+  } catch {
+    return null;
+  }
+}
+
+async function launchSigningKey(env: Env, kind: ExtensionKind): Promise<Uint8Array | null> {
+  // Settings has its own signed target. The five extension routes share the target "extension".
+  const runtimeId = configuredRuntimeId(env, kind);
+  const overlappingRoutes = kind === "settings" ? [] : (Object.keys(ROUTE_SETTINGS) as ExtensionKind[]).filter((other) =>
+    other !== kind && other !== "settings" && (!runtimeId || configuredRuntimeId(env, other) === runtimeId),
+  );
+  const { results } = await env.DB.prepare(
+    `SELECT extension_kind, secret_encrypted FROM app_launch_secrets
+     WHERE extension_kind = ? OR (? = 1 AND extension_kind <> 'settings')`,
+  ).bind(kind, Number(overlappingRoutes.length > 0)).all<{ extension_kind: ExtensionKind; secret_encrypted: string }>();
+  const stored = new Map(results.map((row) => [row.extension_kind, row.secret_encrypted]));
+  const secret = await resolveLaunchSecret(env, kind, stored.get(kind));
+  if (!secret?.trim()) return null;
+
+  const key = new TextEncoder().encode(secret);
+  const usesClientSecret = secret === env.DIDAR_CLIENT_SECRET;
+  if (key.byteLength < 32 || (usesClientSecret && (!env.DIDAR_APP_ID?.trim() || !runtimeId))) return null;
+
+  const otherKeys = await Promise.all(overlappingRoutes.map((other) => resolveLaunchSecret(env, other, stored.get(other))));
+  return otherKeys.includes(secret) ? null : key;
 }
 
 function verifiedContext(
-  claims: JWTPayload, appId: string, runtimeId: string, target: LaunchContext["target"], now: number,
+  claims: JWTPayload, target: LaunchContext["target"], now: number,
 ): LaunchContext | null {
   const { sub, user_id, biz_domain_id, app_id, installation_id, runtime_id, runtime_target, exp, iat, nbf } = claims;
   if (claims.token_use !== "app_launch" || !nonEmptyString(claims.jti) ||
       !isGuid(user_id) || sub !== user_id || !isGuid(biz_domain_id) ||
-      app_id !== appId || !nonEmptyString(installation_id) || runtime_id !== runtimeId || runtime_target !== target ||
+      !isGuid(app_id) || !nonEmptyString(installation_id) || !nonEmptyString(runtime_id) || runtime_target !== target ||
       !isTimestamp(exp) || !isTimestamp(iat) || !isTimestamp(nbf) ||
       exp <= now || iat > now + CLOCK_SKEW_SECONDS || iat >= exp || nbf >= exp) return null;
 
   const base = {
-    userId: user_id, bizDomainId: biz_domain_id, appId, installationId: installation_id,
-    runtimeId, target, jwtExpiresAt: exp,
+    userId: user_id, bizDomainId: biz_domain_id, appId: app_id, installationId: installation_id,
+    runtimeId: runtime_id, target, jwtExpiresAt: exp,
   };
   if (target === "settings_page") {
-    if (["location", "entity_type", "entity_id"].some((key) => Object.hasOwn(claims, key))) return null;
+    if (runtime_id !== app_id || ["location", "entity_type", "entity_id"].some((key) => Object.hasOwn(claims, key))) return null;
     return { ...base, location: null, entityType: null, entityIds: [], view: null };
   }
 
@@ -121,18 +162,18 @@ export async function verifyLaunch(req: Request, env: Env, kind: ExtensionKind):
   const token = single(query, "token");
   if (!token || query.has("launchCode")) return { ok: false, status: 401, message: INVALID_LAUNCH };
 
-  const appId = env.DIDAR_APP_ID;
-  const runtimeId = configuredRuntimeId(env, kind);
-  const dedicated = env[ROUTE_SETTINGS[kind].secret];
-  const key = new TextEncoder().encode(dedicated?.trim() ? dedicated : env.DIDAR_CLIENT_SECRET);
-  if (key.byteLength < 32 || !nonEmptyString(env.DIDAR_CLIENT_ID) || !isGuid(appId) || !nonEmptyString(runtimeId)) {
+  const expectedApp = env.DIDAR_APP_ID?.trim();
+  if (!nonEmptyString(env.DIDAR_CLIENT_ID) || (expectedApp && !isGuid(expectedApp))) {
     return { ok: false, status: 503, message: WRONG_CONFIG };
   }
+  const signingKey = await launchSigningKey(env, kind);
+  if (!signingKey) return { ok: false, status: 503, message: WRONG_CONFIG };
 
   const now = nowSec();
   let claims: JWTPayload;
   try {
-    const jwt = await jwtVerify(token, key, {
+    // Verify the HMAC over the original encoded header and payload before using any claims.
+    const jwt = await jwtVerify(token, signingKey, {
       algorithms: ["HS256"], issuer: ISSUER, audience: env.DIDAR_CLIENT_ID, typ: JWT_TYPE,
       requiredClaims: ["exp", "iat", "nbf", "sub", "jti"], clockTolerance: CLOCK_SKEW_SECONDS,
       currentDate: new Date(now * 1000),
@@ -145,8 +186,10 @@ export async function verifyLaunch(req: Request, env: Env, kind: ExtensionKind):
     return { ok: false, status: 401, message: INVALID_LAUNCH };
   }
 
-  const context = verifiedContext(claims, appId, runtimeId, kind === "settings" ? "settings_page" : "extension", now);
-  if (!context) return { ok: false, status: 401, message: INVALID_LAUNCH };
+  const context = verifiedContext(claims, kind === "settings" ? "settings_page" : "extension", now);
+  if (!context || !matchesConfiguredLaunchIds(env, kind, context)) {
+    return { ok: false, status: 401, message: INVALID_LAUNCH };
+  }
   if (!matchesQuery(query, context)) return { ok: false, status: 400, message: INVALID_CONTEXT, verified: context };
   return { ok: true, launch: { context, jtiHash: await sha256Hex(claims.jti!), bodyHash: claims.body_sha256 } };
 }
@@ -161,6 +204,14 @@ export function consumeLaunch(env: Env, launch: VerifiedLaunch) {
     `INSERT INTO app_launch_uses (jti_hash, expires_at)
      SELECT ?, ? WHERE ? > unixepoch() ON CONFLICT(jti_hash) DO NOTHING`,
   ).bind(launch.jtiHash, exp, exp);
+}
+
+export async function rejectedLaunchUse(env: Env, launch: VerifiedLaunch) {
+  const expired = await env.DB.prepare("SELECT ? <= unixepoch() AS expired")
+    .bind(launch.context.jwtExpiresAt).first<number>("expired");
+  return expired
+    ? { status: 401, message: INVALID_LAUNCH }
+    : { status: 409, message: REPLAYED_LAUNCH };
 }
 
 export function launchEvent(

@@ -1,5 +1,5 @@
 import { DidarError, didarOpenApi } from "./didar";
-import { configuredRuntimeId, consumeLaunch, launchEvent, type LaunchContext, type PageKind, type VerifiedLaunch } from "./run";
+import { consumeLaunch, launchEvent, matchesConfiguredLaunchIds, type LaunchContext, type PageKind, type VerifiedLaunch } from "./run";
 import { Env, getCookie, nowSec, randomToken, sha256Hex } from "./util";
 
 const SESSION_COOKIE = "didar_run";
@@ -45,7 +45,7 @@ export async function getValidRuntimeSession(req: Request, env: Env, kind?: Page
   if (!row || (kind && row.kind !== kind)) return fail("INVALID_SESSION");
 
   const context: LaunchContext = JSON.parse(row.context_json);
-  if (context.appId !== env.DIDAR_APP_ID || context.runtimeId !== configuredRuntimeId(env, row.kind)) {
+  if (!matchesConfiguredLaunchIds(env, row.kind, context)) {
     return fail("INVALID_SESSION");
   }
   return { ok: true, context, sessionExpiresAt: row.expires_at };

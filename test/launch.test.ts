@@ -1,12 +1,181 @@
+import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { encryptSecret, launchSecretContext } from "../src/crypto";
 import worker from "../src/index";
 import { sha256Hex } from "../src/util";
-import { APP_ID, BIZ, CLIENT_ID, CLIENT_SECRET, DESTINATIONS, fakeFetch, launchRequest, makeCtx, makeEnv, migratedDb, req, USER_B } from "./helpers";
+import { APP_ID, BIZ, CLIENT_ID, CLIENT_SECRET, DESTINATIONS, fakeFetch, launchRequest, makeCtx, makeEnv, migratedDb, req, runCookie, USER_B } from "./helpers";
 
 const ROUTES = Object.keys(DESTINATIONS) as (keyof typeof DESTINATIONS)[];
 const SECRET = "  " + "ژ".repeat(16) + "  "; // over 32 UTF-8 bytes but fewer than 32 characters
 
 describe("launch JWT", () => {
+  it.each(ROUTES)("%s verifies independent HMACs over the original encoded segments", async (kind) => {
+    const db = migratedDb();
+    const runtimeBinding = kind === "settings" ? "DIDAR_APP_ID" : `DIDAR_RUNTIME_ID_${kind.toUpperCase()}`;
+    const env = makeEnv(db, { DIDAR_APP_ID: undefined, [runtimeBinding]: undefined });
+    const { ctx } = makeCtx();
+    const secretWithBom = "\uFEFF" + SECRET;
+    db.sqlite.prepare("INSERT INTO app_launch_secrets (extension_kind, secret_encrypted) VALUES (?, ?)")
+      .run(kind, await encryptSecret(env.ENCRYPTION_KEY, secretWithBom, launchSecretContext(kind)));
+
+    const fixture = await launchRequest(kind);
+    const header = '{\n  "typ": "app-launch+jwt",\n  "alg": "HS256"\n}';
+    const payload = JSON.stringify(fixture.claims, null, 2);
+    const base64url = (value: string) => Buffer.from(value, "utf8").toString("base64url");
+    const hmac = (input: string) => createHmac("sha256", Buffer.from(secretWithBom, "utf8")).update(input).digest("base64url");
+    const signingInput = `${base64url(header)}.${base64url(payload)}`;
+    const signature = hmac(signingInput);
+    const launch = (token: string) => {
+      const request = fixture.request();
+      const url = new URL(request.url);
+      url.searchParams.set("token", token);
+      return worker.fetch(req(url.pathname + url.search, {
+        method: request.method, headers: request.headers, body: request.method === "POST" ? fixture.body : undefined,
+      }), env, ctx);
+    };
+
+    const signatureOfDecodedJson = hmac(`${header}.${payload}`);
+    expect((await launch(`${signingInput}.${signatureOfDecodedJson}`)).status).toBe(401);
+    const reserializedPayload = base64url(JSON.stringify(fixture.claims));
+    expect((await launch(`${base64url(header)}.${reserializedPayload}.${signature}`)).status).toBe(401);
+    expect(db.rows("SELECT * FROM extension_events")).toHaveLength(0);
+    const token = `${signingInput}.${signature}`;
+    expect((await launch(token)).status).toBe(kind.startsWith("json_") ? 200 : 303);
+    expect((await launch(token)).status).toBe(409);
+    expect(db.rows("SELECT * FROM extension_events")).toHaveLength(1);
+  });
+
+  it("requires a distinct active key or a pinned runtime ID when extension signing keys are reused", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db, { DIDAR_APP_ID: undefined, DIDAR_RUNTIME_ID_LINK: undefined, JWT_SECRET_CUSTOM_PANEL: SECRET });
+    const { ctx } = makeCtx();
+    const insert = db.sqlite.prepare("INSERT INTO app_launch_secrets (extension_kind, secret_encrypted) VALUES (?, ?)");
+    insert.run("link", await encryptSecret(env.ENCRYPTION_KEY, SECRET, launchSecretContext("link")));
+    const link = await launchRequest("link", { key: SECRET });
+    expect((await worker.fetch(link.request(), env, ctx)).status).toBe(503);
+    expect((await worker.fetch(link.request(), {
+      ...env, DIDAR_RUNTIME_ID_LINK: DESTINATIONS.link.id, DIDAR_RUNTIME_ID_CUSTOM_PANEL: DESTINATIONS.link.id,
+    }, ctx)).status).toBe(503);
+    expect((await worker.fetch(link.request(), { ...env, DIDAR_RUNTIME_ID_LINK: DESTINATIONS.link.id }, ctx)).status).toBe(303);
+
+    insert.run("custom_panel", await encryptSecret(env.ENCRYPTION_KEY, "different-panel-signing-secret-123456", launchSecretContext("custom_panel")));
+    expect((await worker.fetch((await launchRequest("link", { key: SECRET })).request(), env, ctx)).status).toBe(303);
+  });
+
+  it.each(["link", "json_modal"] as const)("%s returns 401 if the token expires before the atomic write", async (kind) => {
+    const db = migratedDb();
+    const launch = await launchRequest(kind);
+    db.sqlite.function("unixepoch", () => Number(launch.claims.exp));
+    const result = await worker.fetch(launch.request(), makeEnv(db), makeCtx().ctx);
+    expect(result.status).toBe(401);
+    expect(db.rows("SELECT * FROM extension_events")).toHaveLength(0);
+    expect(db.rows("SELECT * FROM app_launch_uses")).toHaveLength(0);
+  });
+
+  it("uses the signed app and runtime IDs for a Link launch and its session without ID bindings", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db, { DIDAR_APP_ID: undefined, DIDAR_RUNTIME_ID_LINK: undefined });
+    const { ctx } = makeCtx();
+    const ids = { app_id: USER_B, runtime_id: "runtime-from-signed-link" };
+    const insert = db.sqlite.prepare("INSERT INTO app_launch_secrets (extension_kind, secret_encrypted) VALUES ('link', ?)");
+    insert.run(await encryptSecret(env.ENCRYPTION_KEY, SECRET, launchSecretContext("link")));
+
+    const wrongSignature = await launchRequest("link", { claims: ids });
+    expect((await worker.fetch(wrongSignature.request(), env, ctx)).status).toBe(401);
+    const changedQuery = await launchRequest("link", {
+      key: SECRET, claims: ids, query: (params) => params.set("id", "replacement-runtime"),
+    });
+    expect((await worker.fetch(changedQuery.request(), env, ctx)).status).toBe(400);
+
+    const launch = await launchRequest("link", { key: SECRET, claims: ids });
+    const response = await worker.fetch(launch.request(), env, ctx);
+    expect(response.status).toBe(303);
+    const [row] = db.rows("SELECT context_json FROM app_launch_sessions");
+    expect(JSON.parse(row.context_json)).toMatchObject({ appId: ids.app_id, runtimeId: ids.runtime_id });
+    const followUp = () => req(response.headers.get("Location")!, { cookie: runCookie(response)! });
+    expect((await worker.fetch(followUp(), env, ctx)).status).toBe(200);
+    expect((await worker.fetch(followUp(), { ...env, DIDAR_RUNTIME_ID_LINK: "another-runtime" }, ctx)).status).toBe(401);
+  });
+
+  it("checks signed identities without bindings and requires the Settings runtime to equal the app ID", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db, { DIDAR_APP_ID: "", JWT_SECRET_SETTINGS: SECRET });
+    const { ctx } = makeCtx();
+    for (const claims of [
+      { app_id: "bad-app-id", runtime_id: "bad-app-id" },
+      { app_id: USER_B, runtime_id: APP_ID },
+      { app_id: USER_B, runtime_id: undefined },
+    ]) {
+      const launch = await launchRequest("settings", { key: SECRET, claims });
+      expect((await worker.fetch(launch.request(), env, ctx)).status).toBe(401);
+    }
+    const launch = await launchRequest("settings", { key: SECRET, claims: { app_id: USER_B, runtime_id: USER_B } });
+    expect((await worker.fetch(launch.request(), env, ctx)).status).toBe(303);
+  });
+
+  it("requires expected IDs when only a shared client signing key identifies the request", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db, { DIDAR_APP_ID: undefined, DIDAR_RUNTIME_ID_LINK: undefined, JWT_SECRET_LINK: CLIENT_SECRET });
+    const launch = await launchRequest("link");
+    expect((await worker.fetch(launch.request(), env, makeCtx().ctx)).status).toBe(503);
+  });
+
+  it("uses each destination's encrypted D1 secret before either Wrangler fallback", async () => {
+    const db = migratedDb();
+    const otherSecret = "different-panel-signing-secret-123456";
+    const env = makeEnv(db, { JWT_SECRET_LINK: "worker-binding-for-link-test-123456" });
+    const insert = db.sqlite.prepare("INSERT INTO app_launch_secrets (extension_kind, secret_encrypted) VALUES (?, ?)");
+    const { ctx } = makeCtx();
+    insert.run("link", await encryptSecret(env.ENCRYPTION_KEY, SECRET, launchSecretContext("link")));
+    insert.run("custom_panel", await encryptSecret(env.ENCRYPTION_KEY, otherSecret, launchSecretContext("custom_panel")));
+    const cases = [
+      ["link", SECRET, 303],
+      ["custom_panel", otherSecret, 303],
+      ["link", otherSecret, 401],
+      ["custom_panel", SECRET, 401],
+      ["link", env.JWT_SECRET_LINK!, 401],
+      ["link", CLIENT_SECRET, 401],
+      ["settings", CLIENT_SECRET, 303],
+    ] as const;
+    for (const [kind, signingSecret, status] of cases) {
+      const launch = await launchRequest(kind, { key: signingSecret });
+      expect((await worker.fetch(launch.request(), env, ctx)).status).toBe(status);
+    }
+    const rows = db.dump(["app_launch_secrets"]);
+    expect(rows).not.toContain(SECRET);
+    expect(rows).not.toContain(otherSecret);
+  });
+
+  it("rejects a stored secret encrypted for another route or an unreadable D1 key without falling back", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db, { JWT_SECRET_LINK: CLIENT_SECRET });
+    const { ctx } = makeCtx();
+    const launch = await launchRequest("link");
+    const insert = db.sqlite.prepare("INSERT INTO app_launch_secrets (extension_kind, secret_encrypted) VALUES ('link', ?)");
+    const update = db.sqlite.prepare("UPDATE app_launch_secrets SET secret_encrypted = ? WHERE extension_kind = 'link'");
+    insert.run(await encryptSecret(env.ENCRYPTION_KEY, CLIENT_SECRET, launchSecretContext("custom_panel")));
+    expect((await worker.fetch(launch.request(), env, ctx)).status).toBe(503);
+    update.run("unreadable-ciphertext");
+    expect((await worker.fetch(launch.request(), env, ctx)).status).toBe(503);
+    update.run(await encryptSecret(env.ENCRYPTION_KEY, "too-short", launchSecretContext("link")));
+    expect((await worker.fetch(launch.request(), env, ctx)).status).toBe(503);
+    expect(db.rows("SELECT * FROM app_launch_sessions")).toHaveLength(0);
+  });
+
+  it("uses the current D1 secret after a rotation", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db);
+    const { ctx } = makeCtx();
+    const oldSecret = "previous-test-signing-secret-1234567890";
+    const write = db.sqlite.prepare(`INSERT INTO app_launch_secrets (extension_kind, secret_encrypted) VALUES ('link', ?)
+      ON CONFLICT(extension_kind) DO UPDATE SET secret_encrypted = excluded.secret_encrypted`);
+    write.run(await encryptSecret(env.ENCRYPTION_KEY, oldSecret, launchSecretContext("link")));
+    expect((await worker.fetch((await launchRequest("link", { key: oldSecret })).request(), env, ctx)).status).toBe(303);
+    write.run(await encryptSecret(env.ENCRYPTION_KEY, SECRET, launchSecretContext("link")));
+    expect((await worker.fetch((await launchRequest("link", { key: oldSecret })).request(), env, ctx)).status).toBe(401);
+    expect((await worker.fetch((await launchRequest("link", { key: SECRET })).request(), env, ctx)).status).toBe(303);
+  });
+
   it.each(ROUTES)("%s uses only its route's secret and falls back only when it is unset or whitespace", async (kind) => {
     const db = migratedDb();
     const binding = DESTINATIONS[kind].secret;
