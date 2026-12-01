@@ -64,10 +64,10 @@ install callback URL.
 
 The Worker reads the signing key from the destination's row in D1 `app_launch_secrets`. Each row
 stores a ciphertext bound to its destination and encrypted with the Worker's `ENCRYPTION_KEY`.
-With a distinct signing key per extension, the signed `app_id` and `runtime_id` supply launch
-identity without separate ID bindings. Extensions sharing an active signing key use separate
-expected runtime IDs to bind each token to its intended route. Ambiguous route configuration
-returns 503. Settings has its own signed `runtime_target`.
+Destinations can be configured with the same launch signing key. The signed `app_id` and
+`runtime_id` supply launch identity without separate ID bindings. Set an optional expected
+runtime ID to constrain a route to that exact signed ID. Each launch still needs a fresh JWT with
+its own `jti`, and Settings has its own signed `runtime_target`.
 
 If a destination has no row, the Worker checks its optional `JWT_SECRET_*` binding and then
 `DIDAR_CLIENT_SECRET` if that binding is absent or whitespace only. Using the shared client secret

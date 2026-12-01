@@ -84,38 +84,23 @@ export function matchesConfiguredLaunchIds(env: Env, kind: ExtensionKind, contex
   return (!appId || context.appId === appId) && (!runtimeId || context.runtimeId === runtimeId);
 }
 
-async function resolveLaunchSecret(env: Env, kind: ExtensionKind, encrypted?: string): Promise<string | null> {
-  if (encrypted === undefined) {
-    const dedicated = env[ROUTE_SETTINGS[kind].secret];
-    return dedicated?.trim() ? dedicated : env.DIDAR_CLIENT_SECRET;
-  }
-  try {
-    return await decryptSecret(env.ENCRYPTION_KEY, encrypted, launchSecretContext(kind));
-  } catch {
-    return null;
-  }
-}
-
 async function launchSigningKey(env: Env, kind: ExtensionKind): Promise<Uint8Array | null> {
-  // Settings has its own signed target. The five extension routes share the target "extension".
-  const runtimeId = configuredRuntimeId(env, kind);
-  const overlappingRoutes = kind === "settings" ? [] : (Object.keys(ROUTE_SETTINGS) as ExtensionKind[]).filter((other) =>
-    other !== kind && other !== "settings" && (!runtimeId || configuredRuntimeId(env, other) === runtimeId),
-  );
-  const { results } = await env.DB.prepare(
-    `SELECT extension_kind, secret_encrypted FROM app_launch_secrets
-     WHERE extension_kind = ? OR (? = 1 AND extension_kind <> 'settings')`,
-  ).bind(kind, Number(overlappingRoutes.length > 0)).all<{ extension_kind: ExtensionKind; secret_encrypted: string }>();
-  const stored = new Map(results.map((row) => [row.extension_kind, row.secret_encrypted]));
-  const secret = await resolveLaunchSecret(env, kind, stored.get(kind));
+  const stored = await env.DB.prepare("SELECT secret_encrypted FROM app_launch_secrets WHERE extension_kind = ?")
+    .bind(kind).first<{ secret_encrypted: string }>();
+  const dedicated = env[ROUTE_SETTINGS[kind].secret];
+  let secret = dedicated?.trim() ? dedicated : env.DIDAR_CLIENT_SECRET;
+  if (stored) {
+    try {
+      secret = await decryptSecret(env.ENCRYPTION_KEY, stored.secret_encrypted, launchSecretContext(kind));
+    } catch {
+      return null;
+    }
+  }
   if (!secret?.trim()) return null;
-
   const key = new TextEncoder().encode(secret);
   const usesClientSecret = secret === env.DIDAR_CLIENT_SECRET;
-  if (key.byteLength < 32 || (usesClientSecret && (!env.DIDAR_APP_ID?.trim() || !runtimeId))) return null;
-
-  const otherKeys = await Promise.all(overlappingRoutes.map((other) => resolveLaunchSecret(env, other, stored.get(other))));
-  return otherKeys.includes(secret) ? null : key;
+  if (key.byteLength < 32 || (usesClientSecret && (!env.DIDAR_APP_ID?.trim() || !configuredRuntimeId(env, kind)))) return null;
+  return key;
 }
 
 function verifiedContext(

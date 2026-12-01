@@ -45,21 +45,25 @@ describe("launch JWT", () => {
     expect(db.rows("SELECT * FROM extension_events")).toHaveLength(1);
   });
 
-  it("requires a distinct active key or a pinned runtime ID when extension signing keys are reused", async () => {
+  it("accepts fresh launches for each destination with the same configured signing key and no expected IDs", async () => {
     const db = migratedDb();
-    const env = makeEnv(db, { DIDAR_APP_ID: undefined, DIDAR_RUNTIME_ID_LINK: undefined, JWT_SECRET_CUSTOM_PANEL: SECRET });
+    const ids = Object.fromEntries(ROUTES.filter((kind) => kind !== "settings").map((kind) => [
+      `DIDAR_RUNTIME_ID_${kind.toUpperCase()}`, undefined,
+    ]));
+    const env = makeEnv(db, { ...ids, DIDAR_APP_ID: undefined });
     const { ctx } = makeCtx();
     const insert = db.sqlite.prepare("INSERT INTO app_launch_secrets (extension_kind, secret_encrypted) VALUES (?, ?)");
-    insert.run("link", await encryptSecret(env.ENCRYPTION_KEY, SECRET, launchSecretContext("link")));
-    const link = await launchRequest("link", { key: SECRET });
-    expect((await worker.fetch(link.request(), env, ctx)).status).toBe(503);
-    expect((await worker.fetch(link.request(), {
-      ...env, DIDAR_RUNTIME_ID_LINK: DESTINATIONS.link.id, DIDAR_RUNTIME_ID_CUSTOM_PANEL: DESTINATIONS.link.id,
-    }, ctx)).status).toBe(503);
-    expect((await worker.fetch(link.request(), { ...env, DIDAR_RUNTIME_ID_LINK: DESTINATIONS.link.id }, ctx)).status).toBe(303);
-
-    insert.run("custom_panel", await encryptSecret(env.ENCRYPTION_KEY, "different-panel-signing-secret-123456", launchSecretContext("custom_panel")));
-    expect((await worker.fetch((await launchRequest("link", { key: SECRET })).request(), env, ctx)).status).toBe(303);
+    for (const kind of ROUTES) insert.run(kind, await encryptSecret(env.ENCRYPTION_KEY, SECRET, launchSecretContext(kind)));
+    const launches = [];
+    for (const kind of ROUTES) {
+      const launch = await launchRequest(kind, { key: SECRET });
+      launches.push(launch);
+      expect((await worker.fetch(launch.request(), env, ctx)).status).toBe(kind.startsWith("json_") ? 200 : 303);
+    }
+    const link = launches[0];
+    const repeated = await launchRequest("custom_modal", { key: SECRET, claims: { jti: link.claims.jti } });
+    expect((await worker.fetch(repeated.request(), env, ctx)).status).toBe(409);
+    expect(db.rows("SELECT * FROM extension_events")).toHaveLength(ROUTES.length);
   });
 
   it.each(["link", "json_modal"] as const)("%s returns 401 if the token expires before the atomic write", async (kind) => {
