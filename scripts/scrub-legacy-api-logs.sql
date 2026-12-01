@@ -1,9 +1,8 @@
--- Re-runnable scrub after migration 0006 and the JWT-only cutover.
+-- Re-runnable scrub after all migrations and the JWT-only cutover.
 -- Retains service, URL path, method, status, timings and success. Pre-version logs also retain
 -- extracted error metadata. Version 3 metadata is cleared along with its raw request.
 -- Removes: query strings, headers, request/response bodies and error messages (they may hold the client secret,
--- install codes, launchCodes, Runtime/refresh tokens or api keys). Selects and prints no values. Rows written by
--- the current code (redaction_version = 2) are left as-is.
+-- install codes, launchCodes, Runtime/refresh tokens or api keys). Selects and prints no values.
 --   npx wrangler d1 execute stage-plugin-db --remote --file scripts/scrub-legacy-api-logs.sql
 UPDATE external_api_calls SET
   error_code = COALESCE(error_code, CASE WHEN json_valid(response_body) THEN COALESCE(
@@ -51,4 +50,5 @@ WHERE header IS NOT NULL OR payload IS NOT NULL OR context_json IS NOT NULL OR l
    OR status = 'active';
 
 UPDATE rate_limits SET request_query = NULL, request_headers = NULL, request_user_agent = NULL, request_content_type = NULL
-WHERE request_query IS NOT NULL OR request_headers IS NOT NULL OR request_user_agent IS NOT NULL OR request_content_type IS NOT NULL;
+WHERE logged_request_count IS NULL
+  AND (request_query IS NOT NULL OR request_headers IS NOT NULL OR request_user_agent IS NOT NULL OR request_content_type IS NOT NULL);

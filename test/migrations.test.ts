@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import worker from "../src/index";
-import { makeEnv, migratedDb, readSql } from "./helpers";
+import { makeEnv, migratedDb, migrationFiles, readSql } from "./helpers";
 
 const LEGACY_TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsZWdhY3kifQ.legacysig";
 const LEGACY_SECRET = "legacy-client-secret-xyz";
@@ -38,7 +38,7 @@ describe("migrations on an existing (0001) database", () => {
     db.exec(`INSERT INTO external_api_calls (service, request_started_at, request_method, request_url, response_body, redaction_version)
       VALUES ('new', '2026-11-16', 'POST', 'https://m/x?page=1', '{"data":{"accessToken":"[REDACTED]"}}', 2)`);
     const before = JSON.stringify(db.rows("SELECT * FROM external_api_calls"));
-    db.exec(readSql("migrations/0005_runtime_refresh_tokens.sql"));
+    for (const f of migrationFiles().filter((file) => file >= "0005")) db.exec(readSql(`migrations/${f}`));
     db.exec(readSql("scripts/scrub-legacy-api-logs.sql"));
     db.exec(readSql("scripts/scrub-legacy-api-logs.sql"));
     expect(JSON.stringify(db.rows("SELECT * FROM external_api_calls"))).toBe(before);
@@ -99,16 +99,20 @@ describe("0006: JWT-only sessions", () => {
     }
     expect(db.rows("SELECT api_key_encrypted FROM installations")).toEqual([{ api_key_encrypted: "installed-credential" }]);
     expect(db.rows("SELECT request_body FROM external_api_calls WHERE service = 'v2'")).toEqual([{ request_body: '{"clientSecret":"[REDACTED]"}' }]);
+    for (const f of migrationFiles().filter((file) => file >= "0007")) db.exec(readSql(`migrations/${f}`));
     db.exec(`INSERT INTO external_api_calls (service, request_started_at, request_method, request_url, request_body, redaction_version)
       VALUES ('late-v3', '2026-11-14', 'POST', 'https://marketplace/x?apikey=LEGACYKEY', '${LEGACY_SECRET}', 3);
       INSERT INTO runtime_sessions (session_id_hash, token_hash, expires_at, access_token_encrypted)
         VALUES ('late-session', 'late-tokenhash', 2000000000, 'late-legacy-credential');
-      UPDATE rate_limits SET request_query = 'launchCode=late-legacy-credential'`);
+      UPDATE rate_limits SET request_query = 'launchCode=late-legacy-credential';
+      INSERT INTO rate_limits (rate_key, route_key, window_start, request_count, logged_request_count, request_query)
+        VALUES ('ip:x', '/didar/json-modal', 60, 1, 1, 'source=recorded')`);
     db.exec(readSql("scripts/scrub-legacy-api-logs.sql"));
     const tables = ["external_api_calls", "rate_limits", "runtime_sessions", "runtime_refresh_tokens"];
     const after = db.dump(tables);
     expect(after).not.toContain(LEGACY_SECRET);
     expect(after).not.toContain("late-legacy-credential");
+    expect(db.rows("SELECT request_query FROM rate_limits WHERE logged_request_count = 1")).toEqual([{ request_query: "source=recorded" }]);
     db.exec(readSql("scripts/scrub-legacy-api-logs.sql"));
     expect(db.dump(tables)).toBe(after);
   });

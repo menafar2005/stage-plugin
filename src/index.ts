@@ -1,5 +1,6 @@
 import { installCallback, installStart, pageExtension, sessionInfo } from "./handlers";
 import { corsHeaders, jsonExtension, jsonReply } from "./json-ext";
+import { reserveRateLimit, saveRateLimitExchange } from "./rate-limit";
 import { Bindings, Env, json, LAUNCH_HEADERS, nowSec, text, withConfig } from "./util";
 
 type Handler = (req: Request, env: Env, ctx: ExecutionContext) => Promise<Response>;
@@ -18,26 +19,9 @@ const ROUTES: Record<string, { handler: Handler; json?: boolean }> = {
   "/didar/session": { handler: sessionInfo },
 };
 
-/** Fixed 60s window per IP+route, stored in D1 (rate_limits). Returns true when the request may continue. */
-async function rateLimit(req: Request, env: Env, routeKey: string): Promise<boolean> {
-  const limit = Number(env.RATE_LIMIT_PER_MINUTE ?? 120);
-  const headerIp = req.headers.get("CF-Connecting-IP") ?? "";
-  const ip = /^[\da-f:.]{1,45}$/i.test(headerIp) ? headerIp : "unknown";
-  const windowStart = Math.floor(nowSec() / 60) * 60;
-  const row = await env.DB.prepare(
-    `INSERT INTO rate_limits (rate_key, route_key, window_start, request_count, request_received_at, request_method, request_path)
-     VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP, ?, ?)
-     ON CONFLICT(rate_key, route_key, window_start) DO UPDATE SET request_count = request_count + 1, updated_at = CURRENT_TIMESTAMP,
-       request_received_at = excluded.request_received_at
-     RETURNING request_count`,
-  )
-    .bind(`ip:${ip}`, routeKey, windowStart, req.method, routeKey)
-    .first<{ request_count: number }>();
-  return (row?.request_count ?? 0) <= limit;
-}
-
 export default {
   async fetch(req: Request, bindings: Bindings, ctx: ExecutionContext): Promise<Response> {
+    const receivedAt = Date.now();
     const env = withConfig(bindings);
     const url = new URL(req.url);
     if (url.pathname === "/" || url.pathname === "/health") return json({ ok: true, app: "didar-smart-lead" });
@@ -53,19 +37,36 @@ export default {
         : text(405, "Method not allowed", { ...LAUNCH_HEADERS, Allow: method });
     }
 
-    try {
-      if (!(await rateLimit(req, env, url.pathname))) {
-        return route.json
-          ? jsonReply(env, { ok: false, message: "تعداد درخواست‌ها زیاد است؛ کمی بعد دوباره امتحان کن." }, 429)
-          : text(429, "Too many requests", LAUNCH_HEADERS);
-      }
-      return await route.handler(req, env, ctx);
-    } catch {
+    const internalError = () => {
       console.error("request failed", url.pathname);
       return route.json
         ? jsonReply(env, { ok: false, message: "خطای داخلی پلاگین." }, 500)
         : text(500, "Internal error", LAUNCH_HEADERS);
+    };
+
+    let reservation: Awaited<ReturnType<typeof reserveRateLimit>>;
+    try {
+      reservation = await reserveRateLimit(req, env, url.pathname, receivedAt);
+    } catch {
+      return internalError();
     }
+
+    const requestCopy = req.clone();
+    let response: Response;
+    try {
+      response = reservation.allowed
+        ? await route.handler(req, env, ctx)
+        : route.json
+          ? jsonReply(env, { ok: false, message: "تعداد درخواست‌ها زیاد است؛ کمی بعد دوباره امتحان کن." }, 429)
+          : text(429, "Too many requests", LAUNCH_HEADERS);
+    } catch {
+      response = internalError();
+    }
+    ctx.waitUntil(
+      saveRateLimitExchange(env, reservation, requestCopy, url, response.clone(), Date.now())
+        .catch(() => console.error("rate-limit exchange log failed", url.pathname)),
+    );
+    return response;
   },
 
   async scheduled(_event: ScheduledController, bindings: Bindings): Promise<void> {

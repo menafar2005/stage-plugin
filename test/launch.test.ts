@@ -244,15 +244,20 @@ describe("signed JSON", () => {
     }, null, 2) + "\r\n";
     const launch = await launchRequest("json_modal", { body, key: SECRET });
     const env = makeEnv(db, { JWT_SECRET_JSON_MODAL: SECRET, APP_ENV: "development", LAUNCH_DIAGNOSTICS: "true" });
+    const { ctx, flush } = makeCtx();
     const response = await worker.fetch(launch.request({ headers: {
       "Content-Type": "application/json", Authorization: "header-only-bearer", Referer: launch.path, "User-Agent": CLIENT_SECRET,
-    } }), env, makeCtx().ctx);
+    } }), env, ctx);
     expect(response.status).toBe(200);
     const rawReply = await response.text();
+    await flush();
     const [{ payload, response_body }] = db.rows("SELECT payload, response_body FROM extension_events");
     expect(payload).toBe(body);
     expect(response_body).toBe(rawReply);
-    const metadata = [rawReply, db.dump(["rate_limits", "app_launch_sessions", "app_launch_uses"])].join("\n");
+    const rateRows = db.rows("SELECT request_body, response_body, request_query, request_headers, request_user_agent FROM rate_limits");
+    expect(rateRows[0]).toMatchObject({ request_body: body, response_body: rawReply });
+    const { request_query, request_headers, request_user_agent } = rateRows[0];
+    const metadata = [rawReply, request_query, request_headers, request_user_agent, db.dump(["app_launch_sessions", "app_launch_uses"])].join("\n");
     for (const term of [...terms, launch.token, otherToken, CLIENT_SECRET, SECRET, "header-only-bearer"]) expect(metadata).not.toContain(term);
   });
 });

@@ -1,0 +1,10 @@
+ALTER TABLE rate_limits ADD COLUMN logged_request_count INTEGER;
+ALTER TABLE rate_limits ADD COLUMN request_body TEXT;
+ALTER TABLE rate_limits ADD COLUMN request_body_status TEXT;
+ALTER TABLE rate_limits ADD COLUMN response_created_at DATETIME;
+ALTER TABLE rate_limits ADD COLUMN response_status INTEGER;
+ALTER TABLE rate_limits ADD COLUMN response_status_text TEXT;
+ALTER TABLE rate_limits ADD COLUMN response_headers TEXT;
+ALTER TABLE rate_limits ADD COLUMN response_body TEXT;
+ALTER TABLE rate_limits ADD COLUMN response_body_status TEXT;
+ALTER TABLE rate_limits ADD COLUMN duration_ms INTEGER;

@@ -92,7 +92,7 @@ npx wrangler versions upload --secrets-file <protected-json-file>
 
 Apply pending migrations to the target D1 before activating the new version. Migration 0006 sets up the
 JWT-only sessions and replay protection. Migration 0007 adds JSON response storage and the table for
-large API log bodies.
+large API log bodies. Migration 0008 adds request and response details to `rate_limits`.
 
 ```bash
 npm run db:migrate:remote
@@ -128,8 +128,16 @@ parts with no separator. The parts expire with their API call row. Historic rows
 [D1 size limits](https://developers.cloudflare.com/d1/platform/limits/)
 
 The Worker masks credentials in separately logged URLs, headers and error metadata.
-The Worker keeps minimal inbound rate-limit metadata. Wrangler disables invocation logs and traces
-and enables query-string redaction. Migration 0006 removes old stored runtime
+For each IP, route and one-minute window, `rate_limits` keeps a request count and the latest
+completed exchange. The `logged_request_count` column identifies the request represented by the stored
+details. The row contains request metadata, response status and headers, and both original UTF-8
+bodies for requests handled by the rate limiter, including error and rate-limit responses.
+Query parameters and headers use the credential masking rules. Missing metadata is an empty string.
+The `request_body_status` and `response_body_status` fields distinguish a captured body from an absent,
+unreadable, or oversized body. The capture limit is 512 KiB per body. The daily rate-limit cleanup
+also deletes the exchange details.
+
+Wrangler disables invocation logs and traces and enables query-string redaction. Migration 0006 removes old stored runtime
 credentials and scrubs the version 3 log rows that used to capture raw requests. After the authorized
 rollout, use the rerunnable scrub and counts-only check to cover rows the previous Worker may have
 added during the rollout.
