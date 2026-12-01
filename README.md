@@ -163,7 +163,9 @@ The Worker masks credentials in separately logged URLs, headers and error metada
 For each IP, route and one-minute window, `rate_limits` keeps a request count and the latest
 completed exchange. The `logged_request_count` column identifies the request represented by the stored
 details. The row contains request metadata, response status and headers, and both original UTF-8
-bodies for requests handled by the rate limiter, including error and rate-limit responses.
+bodies for registered paths, including error and rate-limit responses. CORS preflights and
+unsupported methods use separate rows with `|preflight` and `|method-not-allowed` rate-key suffixes.
+These requests preserve the GET or POST execution quota and the latest launch details.
 Query parameters and headers use the credential masking rules. Missing metadata is an empty string.
 The `request_body_status` and `response_body_status` fields distinguish a captured body from an absent,
 unreadable, or oversized body. The capture limit is 512 KiB per body. The daily rate-limit cleanup

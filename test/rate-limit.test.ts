@@ -4,6 +4,47 @@ import { reserveRateLimit, saveRateLimitExchange } from "../src/rate-limit";
 import { makeCtx, makeEnv, migratedDb, req } from "./helpers";
 
 describe("rate-limit exchange records", () => {
+  it("records JSON Panel preflight and method errors without changing the execution quota or snapshot", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db);
+    const { ctx, flush } = makeCtx();
+    const path = "/didar/json-panel";
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const post = () => worker.fetch(req(path, { method: "POST", body: "{}" }), env, ctx);
+      expect((await post()).status).toBe(401);
+      const preflight = await worker.fetch(req(path, {
+        method: "OPTIONS", headers: { Origin: env.DIDAR_ORIGIN, "Access-Control-Request-Method": "POST" },
+      }), env, ctx);
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get("Access-Control-Allow-Origin")).toBe(env.DIDAR_ORIGIN);
+      expect((await worker.fetch(req(path), env, ctx)).status).toBe(405);
+      await flush();
+      expect(db.rows("SELECT rate_key, request_count, request_method, response_status FROM rate_limits ORDER BY rate_key"))
+        .toEqual([
+          { rate_key: "ip:203.0.113.9", request_count: 1, request_method: "POST", response_status: 401 },
+          { rate_key: "ip:203.0.113.9|method-not-allowed", request_count: 1, request_method: "GET", response_status: 405 },
+          { rate_key: "ip:203.0.113.9|preflight", request_count: 1, request_method: "OPTIONS", response_status: 204 },
+        ]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("records App Settings requests for an unsupported method and for a missing token", async () => {
+    const db = migratedDb();
+    const env = makeEnv(db);
+    const { ctx, flush } = makeCtx();
+    expect((await worker.fetch(req("/didar/settings", { method: "POST" }), env, ctx)).status).toBe(405);
+    expect((await worker.fetch(req("/didar/settings"), env, ctx)).status).toBe(401);
+    await flush();
+    expect(db.rows("SELECT route_key, request_method, response_status FROM rate_limits ORDER BY response_status")).toEqual([
+      { route_key: "/didar/settings", request_method: "GET", response_status: 401 },
+      { route_key: "/didar/settings", request_method: "POST", response_status: 405 },
+    ]);
+  });
+
   it("fills request and response metadata even when the handler returns an authorization error", async () => {
     const db = migratedDb();
     const env = makeEnv(db);

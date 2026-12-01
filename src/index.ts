@@ -30,11 +30,23 @@ export default {
     if (!route) return text(404, "Not found", LAUNCH_HEADERS);
 
     const method = route.json ? "POST" : "GET";
-    if (req.method === "OPTIONS" && route.json) return new Response(null, { status: 204, headers: corsHeaders(env) });
+    const logFailure = () => console.error("rate-limit exchange log failed", url.pathname);
     if (req.method !== method) {
-      return route.json
-        ? jsonReply(env, { ok: false, message: "Method not allowed" }, 405, { Allow: "POST, OPTIONS" })
-        : text(405, "Method not allowed", { ...LAUNCH_HEADERS, Allow: method });
+      const preflight = route.json && req.method === "OPTIONS";
+      const response = preflight
+        ? new Response(null, { status: 204, headers: corsHeaders(env) })
+        : route.json
+          ? jsonReply(env, { ok: false, message: "Method not allowed" }, 405, { Allow: "POST, OPTIONS" })
+          : text(405, "Method not allowed", { ...LAUNCH_HEADERS, Allow: method });
+      const requestCopy = req.clone();
+      const responseCopy = response.clone();
+      const completedAt = Date.now();
+      ctx.waitUntil(
+        reserveRateLimit(req, env, url.pathname, receivedAt, preflight ? "preflight" : "method-not-allowed")
+          .then((reservation) => saveRateLimitExchange(env, reservation, requestCopy, url, responseCopy, completedAt))
+          .catch(logFailure),
+      );
+      return response;
     }
 
     const internalError = () => {
@@ -64,7 +76,7 @@ export default {
     }
     ctx.waitUntil(
       saveRateLimitExchange(env, reservation, requestCopy, url, response.clone(), Date.now())
-        .catch(() => console.error("rate-limit exchange log failed", url.pathname)),
+        .catch(logFailure),
     );
     return response;
   },

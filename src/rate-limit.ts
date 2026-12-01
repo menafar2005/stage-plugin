@@ -1,18 +1,22 @@
 import { collectSecrets, type Env, envSecrets, isSecretKey, redactHeaders, redactMessage, redactedQuery } from "./util";
 
 type Reservation = { id: number; request_count: number; ip: string; country: string; receivedAt: number; allowed: boolean };
+type RateLimitBucket = "launch" | "preflight" | "method-not-allowed";
 
-export async function reserveRateLimit(req: Request, env: Env, path: string, receivedAt: number): Promise<Reservation> {
+export async function reserveRateLimit(
+  req: Request, env: Env, path: string, receivedAt: number, bucket: RateLimitBucket = "launch",
+): Promise<Reservation> {
   const limit = Number(env.RATE_LIMIT_PER_MINUTE ?? 120);
   const headerIp = req.headers.get("CF-Connecting-IP") ?? "";
   const ip = /^[\da-f:.]{1,45}$/i.test(headerIp) ? headerIp : "";
   const country = req.cf?.country ?? req.headers.get("CF-IPCountry");
   const windowStart = Math.floor(receivedAt / 60_000) * 60;
+  const rateKey = `ip:${ip || "unknown"}${bucket === "launch" ? "" : `|${bucket}`}`;
   const row = await env.DB.prepare(
     `INSERT INTO rate_limits (rate_key, route_key, window_start, request_count) VALUES (?, ?, ?, 1)
      ON CONFLICT(rate_key, route_key, window_start) DO UPDATE SET request_count = request_count + 1, updated_at = CURRENT_TIMESTAMP
      RETURNING id, request_count`,
-  ).bind(`ip:${ip || "unknown"}`, path, windowStart).first<{ id: number; request_count: number }>();
+  ).bind(rateKey, path, windowStart).first<{ id: number; request_count: number }>();
   if (!row) throw new Error("Missing rate-limit reservation");
   return { ...row, ip, country: typeof country === "string" ? country : "", receivedAt, allowed: row.request_count <= limit };
 }
