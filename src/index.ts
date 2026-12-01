@@ -15,7 +15,7 @@ const ROUTES: Record<string, { handler: Handler; json?: boolean }> = {
   "/didar/custom-modal": { handler: (req, env) => pageExtension(req, env, "custom_modal") },
   "/didar/json-panel": { handler: (req, env) => jsonExtension(req, env, "json_panel"), json: true },
   "/didar/custom-panel": { handler: (req, env) => pageExtension(req, env, "custom_panel", "hello custom Panel!") },
-  "/didar/settings": { handler: (req, env) => pageExtension(req, env, "settings") },
+  "/didar/settings": { handler: (req, env) => pageExtension(req, env, "settings", "hello app setting") },
   "/didar/session": { handler: sessionInfo },
 };
 

@@ -7,7 +7,12 @@ import { APP_ID, BIZ, DESTINATIONS, fakeFetch, launchRequest, makeCtx, makeEnv, 
 afterEach(() => vi.useRealTimers());
 
 describe("local page sessions", () => {
-  it.each(["link", "custom_modal", "custom_panel", "settings"] as const)("%s redirects to the clean page and retains its content", async (kind) => {
+  it.each([
+    ["link", "Hello DIDAR!"],
+    ["custom_modal", "Hello DIDAR!"],
+    ["custom_panel", "hello custom Panel!"],
+    ["settings", "hello app setting"],
+  ] as const)("%s redirects to the clean page and retains its content", async (kind, message) => {
     const db = migratedDb();
     const env = makeEnv(db);
     const { ctx } = makeCtx();
@@ -27,7 +32,7 @@ describe("local page sessions", () => {
       expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
     }
     const html = await page.text();
-    expect(html).toContain(kind === "custom_panel" ? "hello custom Panel!" : "Hello DIDAR!");
+    expect(html).toContain(`<h1 dir="auto">${message}</h1>`);
     expect(html).not.toContain(launch.token);
     expect(html).not.toContain(USER_A);
     const row = db.rows("SELECT * FROM app_launch_sessions")[0];

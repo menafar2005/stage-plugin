@@ -8,7 +8,7 @@ is `stage-plugin-db`. Register these paths on the Worker's HTTPS origin in Devel
 | Link | `/didar/link` | GET | Opens the Hello DIDAR page in a tab |
 | Custom modal | `/didar/custom-modal` | GET | Opens the Hello DIDAR iframe |
 | Custom panel | `/didar/custom-panel` | GET | Opens the custom panel iframe |
-| Settings | `/didar/settings` | GET | Opens the settings iframe |
+| App Settings | `/didar/settings` | GET | Opens the `hello app setting` iframe |
 | JSON modal | `/didar/json-modal` | POST | Validates the form against [its schema](didar/json-modal.schema.json) and saves an event |
 | JSON panel | `/didar/json-panel` | POST | Returns the signed business's stats using [the panel structure](didar/json-panel.structure.json) |
 
